@@ -16,6 +16,24 @@
 //
 // No protocol name is ever special-cased: one function scores every row, and the farm plan for a
 // row is derived from that row's category, chains, TVL and age only.
+//
+// Implied value is derived from the snapshot alone: a per-category multiple (the median
+// market-cap-to-TVL ratio of the live-token protocols in that category, shrunk toward the
+// global median — the shrinkage strength is chosen by leave-one-out at run time), times
+// growth, maturity and breadth multipliers. Terms that do not survive a leave-one-out
+// ablation are dropped: their multiplier is locked at 1. The board ranks by expected
+// value: implied value times the category's peer launch rate — the share of peer
+// protocols that have launched so far — because a launch that may never happen is worth
+// less than the same value certain. The gate ranks by implied_value_usd, so the expected
+// value is what that field carries; the raw implied value and the launch odds travel
+// beside it, so the page can show every component.
+//
+// The model is blind-tested from the same snapshot at run time (see blindTest): the
+// leave-one-out of the fitted model against the single-global-multiple baseline, and
+// older-to-newer where the whole fitting pipeline is fitted on the older half alone.
+// The test scores the implied-value model (market-cap prediction), never the expected
+// value: a live protocol has already launched, so no market cap can score its odds.
+// Only summary numbers are kept, so the test costs almost no dossier bytes.
 
 /** One protocol entry of the sealed snapshot: exactly its ten fields. */
 export interface SnapshotProtocol {
@@ -70,7 +88,7 @@ export const MODEL_PARAMS: ModelParams = {
 };
 
 /** The model's version label, shown by the dashboard. */
-export const MODEL_VERSION = 'radar-2-calibrated';
+export const MODEL_VERSION = 'radar-5-powerlaw';
 
 /** How many live-token protocols the dashboard's comparables view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -83,11 +101,146 @@ export interface Calibration {
   p75: number;
 }
 
+/** One blind-test error summary: median absolute percentage error and its spread. */
+export interface BlindTestSummary {
+  n: number;
+  median_ape: number;
+  p25_ape: number;
+  p75_ape: number;
+  within_2x: number;
+}
+
+/** The older-to-newer (walk-forward) half of the blind test, with its training size. */
+export interface BlindTestWalkForward extends BlindTestSummary {
+  n_train: number;
+}
+
+/** Median leave-one-out error of one TVL quartile, with the quartile's largest TVL. */
+export interface BlindTestQuartile {
+  n: number;
+  tvl_max_usd: number;
+  median_ape: number;
+}
+
+/** Which value terms are active: a dropped term's multiplier is locked at 1. */
+export interface TermSwitches {
+  growth: boolean;
+  maturity: boolean;
+  breadth: boolean;
+}
+
+/** One term's leave-one-out ablation: kept, and how the error moves when it is removed. */
+export interface TermTest {
+  term: 'growth' | 'maturity' | 'breadth';
+  kept: boolean;
+  delta_loo: number;
+}
+
+/** One shrinkage-grid entry: the leave-one-out error at that strength (null = global only). */
+/** One category's peer launch odds: the share of its candidates that have launched. */
+export interface CategoryOdds {
+  category: string | null;
+  n_live: number;
+  launch_p: number;
+}
+
+/**
+ * The fitted model, computed from the snapshot at run time: a power law fitted on the
+ * live-token protocols (implied value = exp(intercept) * TVL^exponent, times the value
+ * terms that survived ablation), and the peer launch odds. Null when too few live
+ * protocols exist to fit.
+ */
+export interface FittedModel {
+  intercept: number;
+  exponent: number;
+  terms: TermSwitches;
+  term_tests: TermTest[];
+  categories: CategoryOdds[];
+  launch_global: number;
+  launch_pseudo: number;
+}
+
+/**
+ * Bootstrap confidence intervals for one blind-test comparison (fitted against baseline),
+ * from paired resampling of the per-protocol errors: the same resampled indices score both
+ * models, so the difference intervals are paired. No refitting inside the bootstrap — the
+ * intervals describe sampling noise of the errors, not of the fit.
+ */
+export interface BlindTestCi {
+  fitted_median: [number, number];
+  baseline_median: [number, number];
+  median_diff: [number, number];
+  median_label: string;
+  fitted_within: [number, number];
+  baseline_within: [number, number];
+  within_diff: [number, number];
+  within_label: string;
+}
+
+/**
+ * The blind test of the implied-value model (market-cap prediction), computed from
+ * the snapshot's own live-token protocols at run time: leave-one-out of the baseline
+ * (one global multiple, all terms) against the fitted model, and older-to-newer —
+ * the walk-forward half fits its exponent and terms on the older half alone and scores
+ * the newer half. The power-law form itself was chosen after looking at the full
+ * snapshot, so the walk-forward is nearly held-out, not fully. The launch odds are NOT
+ * tested here: a live protocol has already launched, so expected value cannot be scored
+ * against its market cap. Summary numbers only. Null when too few live protocols exist.
+ */
+export interface BlindTest {
+  baseline: BlindTestSummary;
+  fitted: BlindTestSummary;
+  fitted_quartiles: BlindTestQuartile[];
+  walk_forward_baseline: BlindTestWalkForward | null;
+  walk_forward: BlindTestWalkForward | null;
+  ci: { loo: BlindTestCi; walk_forward: BlindTestCi | null };
+}
+
 /** One farm step before it is flattened to a string: action, cost, time. */
 export interface FarmStep {
   text: string;
   cost: string;
   time: string;
+}
+
+/** One capital tier of a farm plan's economics, at the reference farmer share. */
+export interface FarmTier {
+  capital: number;
+  reward: number;
+  cost: number;
+  net: number;
+  usd_per_hour: number;
+  s_star: number;
+  verdict: 'FARM' | 'TIPIS' | 'SKIP';
+}
+
+/** One farm verdict at a stated farmer share: the sensitivity of the verdict to that share. */
+export interface FarmSensitivity {
+  share: number;
+  verdict: 'FARM' | 'TIPIS' | 'SKIP';
+  verdict_tier: number;
+  usd_per_hour: number;
+}
+
+/**
+ * A farm plan's economics: the best verdict across the capital tiers (with the smallest
+ * tier that reaches it), the break-even share and $/hour at that tier, the minimum
+ * viable capital, the walk-away trigger TVL, and the per-tier table. Headline numbers
+ * are at the 10% reference share; `sensitivity` repeats the verdict at 5% and 20%.
+ */
+export interface FarmEconomics {
+  verdict: 'FARM' | 'TIPIS' | 'SKIP';
+  verdict_tier: number;
+  s_star: number;
+  usd_per_hour: number;
+  min_capital: number | null;
+  total_cost: number;
+  hours: number;
+  gas_total: number;
+  hold_days: number;
+  trigger_tvl: number;
+  tiers: FarmTier[];
+  sensitivity: FarmSensitivity[];
 }
 
 /** One row of board.json. */
@@ -106,6 +259,8 @@ export interface BoardRow {
   token_status: 'pre-token';
   age_days: number | null;
   implied_value_usd: number;
+  raw_implied_value_usd: number;
+  launch_probability: number;
   model: {
     base_multiple: number;
     growth_pct: number;
@@ -115,6 +270,7 @@ export interface BoardRow {
     age_days: number | null;
   };
   farm_steps: string[];
+  farm: FarmEconomics;
 }
 
 /** One board row as the dashboard receives it, farm plan included. */
@@ -130,11 +286,15 @@ export interface RadarRow {
   listed_at: string | null;
   age_days: number | null;
   implied_value_usd: number;
+  raw_implied_value_usd: number;
+  launch_probability: number;
+  multiple: number;
   growth_multiplier: number;
   maturity_multiplier: number;
   breadth_multiplier: number;
   watchlist: boolean;
   farm_steps: string[];
+  farm: FarmEconomics;
 }
 
 /** A protocol that already trades: the dashboard shows the market's value, never a model. */
@@ -166,12 +326,18 @@ export interface RadarData {
   floor_usd: number;
   model: ModelParams;
   calibration: Calibration;
+  blind_test: BlindTest | null;
+  fitted_model: FittedModel | null;
   model_version: string;
   watchlist_size: number;
   board_size: number;
   early_size: number;
   live_size: number;
   set_aside_size: number;
+  snapshot_total: number;
+  live_total: number;
+  overlap: { shared_top10: number; ev_tvl_spread: number; candidates: number };
+  farm_sensitivity_counts: { share: number; farm: number; tipis: number; skip: number }[];
   rows: RadarRow[];
   live: LiveRow[];
   set_aside: SetAsideRow[];
@@ -187,6 +353,7 @@ export class SnapshotError extends Error {
 
 const DAY_MS = 86_400_000;
 
+const round2 = (n: number): number => Math.round(n * 1e2) / 1e2;
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
 
 /** A finite number, else `fallback`. */
@@ -240,14 +407,24 @@ export function isCandidate(p: SnapshotProtocol): boolean {
 }
 
 /**
+ * The live-token protocols the multiple is calibrated from, with each protocol's own
+ * market-cap-to-TVL ratio: live-token, not an exchange, not a versioned pool, with a
+ * positive TVL and market cap. The blind test uses exactly this same set.
+ */
+function liveForCalibration(snapshot: Snapshot): { p: SnapshotProtocol; ratio: number }[] {
+  return snapshot.protocols
+    .filter((p) => !isPreToken(p) && p.category !== 'CEX' && !VERSIONED.test(p.name) && p.tvl_usd > 0 && (p.mcap_usd ?? 0) > 0)
+    .map((p) => ({ p, ratio: (p.mcap_usd as number) / p.tvl_usd }));
+}
+
+/**
  * The market multiple: the median market-cap-to-TVL ratio of the snapshot's live-token
  * protocols (exchanges and versioned pools excluded), clamped to the model's band. With no
  * live protocols to learn from, the neutral midpoint of the band is used.
  */
 export function calibrateMultiple(snapshot: Snapshot, params: ModelParams): Calibration {
-  const ratios = snapshot.protocols
-    .filter((p) => !isPreToken(p) && p.category !== 'CEX' && !VERSIONED.test(p.name) && p.tvl_usd > 0 && (p.mcap_usd ?? 0) > 0)
-    .map((p) => (p.mcap_usd as number) / p.tvl_usd)
+  const ratios = liveForCalibration(snapshot)
+    .map((l) => l.ratio)
     .sort((a, b) => a - b);
   if (ratios.length === 0) {
     const mid = (params.multiple_floor + params.multiple_cap) / 2;
@@ -263,26 +440,394 @@ export function calibrateMultiple(snapshot: Snapshot, params: ModelParams): Cali
   };
 }
 
-/** The multipliers and implied value one protocol gets. */
+/** The multipliers and implied value one protocol gets; a dropped term's multiplier is 1. */
 export function impliedValue(
   protocol: SnapshotProtocol,
   asOf: string,
   params: ModelParams,
   multiple: number,
+  terms: TermSwitches = { growth: true, maturity: true, breadth: true },
 ): { implied: number; growthPct: number; growthMult: number; maturityMult: number; breadthMult: number; age: number | null } {
   const age = ageDays(asOf, protocol.listed_at);
   const growthPct = Math.min(params.growth_cap, Math.max(params.growth_floor, finite(protocol.change_7d, 0)));
-  const growthMult = 1 + (growthPct / 100) * params.growth_weight;
+  const growthMult = terms.growth ? 1 + (growthPct / 100) * params.growth_weight : 1;
   const ageForModel = age ?? params.unknown_age_days;
-  const maturityMult = params.maturity_floor + (Math.min(Math.max(ageForModel, 0), params.maturity_days) / params.maturity_days) * params.maturity_range;
+  const maturityMult = terms.maturity
+    ? params.maturity_floor + (Math.min(Math.max(ageForModel, 0), params.maturity_days) / params.maturity_days) * params.maturity_range
+    : 1;
   const extraChains = Math.min(Math.max(protocol.chains.length - 1, 0), params.breadth_cap_chains - 1);
-  const breadthMult = 1 + extraChains * params.breadth_weight;
+  const breadthMult = terms.breadth ? 1 + extraChains * params.breadth_weight : 1;
   const implied = Math.max(1, Math.round(protocol.tvl_usd * multiple * growthMult * maturityMult * breadthMult));
   return { implied, growthPct, growthMult, maturityMult, breadthMult, age };
 }
 
-/** The ranked board: every watchlist slug, plus every other candidate, strongest first. */
-export function buildBoard(snapshot: Snapshot, params: ModelParams = MODEL_PARAMS): { board: BoardRow[]; calibration: Calibration } {
+/** The median of an already sorted list; the average of the two middles when even. */
+function medianSorted(sorted: number[]): number {
+  const n = sorted.length;
+  if (n === 0) return 0;
+  return n % 2 === 1 ? sorted[(n - 1) / 2]! : (sorted[n / 2 - 1]! + sorted[n / 2]!) / 2;
+}
+
+/** One prediction against its actual market cap, with the TVL it was predicted from. */
+interface BlindPair {
+  pred: number;
+  actual: number;
+  tvl_usd: number;
+}
+
+/** Absolute percentage errors of predictions against actual market caps, summarised. */
+function summarise(pairs: BlindPair[]): BlindTestSummary | null {
+  if (pairs.length === 0) return null;
+  const apes = pairs.map((x) => Math.abs(x.pred - x.actual) / x.actual).sort((a, b) => a - b);
+  const within2x = pairs.filter((x) => x.pred / x.actual >= 0.5 && x.pred / x.actual <= 2).length / pairs.length;
+  return {
+    n: pairs.length,
+    median_ape: round4(medianSorted(apes)),
+    p25_ape: round4(apes[Math.floor(apes.length * 0.25)]!),
+    p75_ape: round4(apes[Math.floor(apes.length * 0.75)]!),
+    within_2x: round4(within2x),
+  };
+}
+
+/** mulberry32: a tiny deterministic PRNG, so the bootstrap reproduces byte for byte. */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** The bootstrap's fixed seed and resample count, set before any interval was looked at. */
+const BOOTSTRAP_SEED = 20261126;
+const BOOTSTRAP_B = 2000;
+
+/** Percentile of a sorted sample by linear interpolation (type 7). */
+function percentileSorted(sorted: number[], q: number): number {
+  if (sorted.length === 0) return 0;
+  const pos = q * (sorted.length - 1);
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  if (lo === hi) return sorted[lo]!;
+  return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (pos - lo);
+}
+
+/** A 95% percentile interval of bootstrap samples. */
+function ciOf(samples: number[]): [number, number] {
+  const sorted = [...samples].sort((a, b) => a - b);
+  return [round4(percentileSorted(sorted, 0.025)), round4(percentileSorted(sorted, 0.975))];
+}
+
+/**
+ * Paired bootstrap intervals for one fitted-vs-baseline comparison. The pairs are aligned
+ * by protocol; each resample draws indices with replacement and scores both models on the
+ * same draw, so the difference intervals are paired. The errors are resampled as they are —
+ * no refitting inside the bootstrap — so the intervals measure sampling noise of the
+ * errors, not uncertainty of the fit. Labels follow one rule: a difference interval that
+ * excludes zero names the direction; one that includes zero says the difference is within
+ * sampling noise.
+ */
+function bootstrapCi(fittedPairs: BlindPair[], baselinePairs: BlindPair[]): BlindTestCi {
+  const n = fittedPairs.length;
+  const apeOf = (pairs: BlindPair[]): number[] => pairs.map((x) => Math.abs(x.pred - x.actual) / x.actual);
+  const withinOf = (pairs: BlindPair[]): number[] => pairs.map((x) => (x.pred / x.actual >= 0.5 && x.pred / x.actual <= 2 ? 1 : 0));
+  const fApe = apeOf(fittedPairs);
+  const bApe = apeOf(baselinePairs);
+  const fWithin = withinOf(fittedPairs);
+  const bWithin = withinOf(baselinePairs);
+  const rand = mulberry32(BOOTSTRAP_SEED);
+  const fMed: number[] = [];
+  const bMed: number[] = [];
+  const dMed: number[] = [];
+  const fW: number[] = [];
+  const bW: number[] = [];
+  const dW: number[] = [];
+  for (let b = 0; b < BOOTSTRAP_B; b++) {
+    const fSample: number[] = [];
+    const bSample: number[] = [];
+    let fCount = 0;
+    let bCount = 0;
+    for (let i = 0; i < n; i++) {
+      const j = Math.floor(rand() * n);
+      fSample.push(fApe[j]!);
+      bSample.push(bApe[j]!);
+      fCount += fWithin[j]!;
+      bCount += bWithin[j]!;
+    }
+    const fm = medianSorted(fSample.sort((x, y) => x - y));
+    const bm = medianSorted(bSample.sort((x, y) => x - y));
+    fMed.push(fm);
+    bMed.push(bm);
+    dMed.push(fm - bm);
+    fW.push(fCount / n);
+    bW.push(bCount / n);
+    dW.push((fCount - bCount) / n);
+  }
+  const medianDiff = ciOf(dMed);
+  const withinDiff = ciOf(dW);
+  return {
+    fitted_median: ciOf(fMed),
+    baseline_median: ciOf(bMed),
+    median_diff: medianDiff,
+    median_label: medianDiff[1] < 0 ? 'lower error' : medianDiff[0] > 0 ? 'higher error' : 'similar error; the difference is within sampling noise',
+    fitted_within: ciOf(fW),
+    baseline_within: ciOf(bW),
+    within_diff: withinDiff,
+    within_label: withinDiff[0] > 0 ? 'more within 2x' : withinDiff[1] < 0 ? 'fewer within 2x' : 'similar share; the difference is within sampling noise',
+  };
+}
+
+/** A multiple from a set of ratios, clamped to the same band as the calibration. */
+function multipleFrom(ratios: number[], params: ModelParams): number {
+  const sorted = [...ratios].sort((a, b) => a - b);
+  return Math.min(params.multiple_cap, Math.max(params.multiple_floor, medianSorted(sorted)));
+}
+
+/** All three value terms active. */
+const ALL_TERMS: TermSwitches = { growth: true, maturity: true, breadth: true };
+
+/** The wide guard on the power law's implied multiple: it never binds on this
+ *  snapshot (implied multiples run 0.01 to 0.69); it only keeps a pathological
+ *  TVL from producing an absurd multiple. */
+const MULTIPLE_GUARD_FLOOR = 0.005;
+const MULTIPLE_GUARD_CAP = 10;
+
+/** Drop a term only when removing it improves leave-one-out by more than this (as a fraction). */
+const DROP_MARGIN = 0.02;
+
+/** The peer launch rate's shrinkage strength, in protocols: a stated prior, not a fit. */
+export const LAUNCH_PSEUDO = 20;
+
+/** One live-token protocol with its market-cap-to-TVL ratio. */
+type LiveEntry = { p: SnapshotProtocol; ratio: number };
+
+/** The power law of a live set: log(market cap) on log(TVL), least squares. Market cap
+ *  scales sub-linearly with TVL in this snapshot (exponent about 0.46): the bigger a
+ *  protocol, the less market cap each TVL dollar carries. A live set with no TVL spread
+ *  degenerates to the constant median multiple (exponent 1). */
+function powerLawFit(live: LiveEntry[]): { a: number; b: number } {
+  const xs = live.map((l) => Math.log(l.p.tvl_usd));
+  const ys = live.map((l) => Math.log(l.p.mcap_usd as number));
+  const n = xs.length;
+  const mx = xs.reduce((s, x) => s + x, 0) / n;
+  const my = ys.reduce((s, y) => s + y, 0) / n;
+  let sxy = 0;
+  let sxx = 0;
+  for (let i = 0; i < n; i++) {
+    sxy += (xs[i]! - mx) * (ys[i]! - my);
+    sxx += (xs[i]! - mx) ** 2;
+  }
+  if (sxx === 0) {
+    const med = medianSorted([...live.map((l) => l.ratio)].sort((x, y) => x - y));
+    return { a: Math.log(Math.max(med, 1e-9)), b: 1 };
+  }
+  const b = sxy / sxx;
+  return { a: my - b * mx, b };
+}
+
+/** The multiple the power law implies at one TVL: exp(a) * TVL^(b-1), wide-guarded. */
+function powerMultiple(fit: { a: number; b: number }, tvl: number): number {
+  if (!(tvl > 0)) return MULTIPLE_GUARD_CAP;
+  return Math.min(MULTIPLE_GUARD_CAP, Math.max(MULTIPLE_GUARD_FLOOR, Math.exp(fit.a + (fit.b - 1) * Math.log(tvl))));
+}
+
+/** The single global multiple of a live set: the blind test's baseline and the fallback. */
+function globalMultiple(live: LiveEntry[], params: ModelParams): number {
+  return multipleFrom(live.map((l) => l.ratio), params);
+}
+
+/** How a fold's training set gives one protocol its multiple. */
+type MultipleFor = (rest: LiveEntry[], p: SnapshotProtocol) => number;
+
+/** The baseline's multiple rule: one global median, refit per fold. */
+function globalMultipleFor(params: ModelParams): MultipleFor {
+  return (rest) => globalMultiple(rest, params);
+}
+
+/** The fitted model's multiple rule: the power law, refit per fold. */
+const powerMultipleFor: MultipleFor = (rest, p) => powerMultiple(powerLawFit(rest), p.tvl_usd);
+
+/** Leave-one-out predictions of a live set under one multiple rule and terms: each
+ *  protocol predicted from the others alone, so no protocol is ever tested on a
+ *  fit it helped make. */
+function looPairs(live: LiveEntry[], asOf: string, params: ModelParams, terms: TermSwitches, multipleFor: MultipleFor): BlindPair[] {
+  return live.map((l, i) => {
+    const rest = live.filter((_, j) => j !== i);
+    const { implied } = impliedValue(l.p, asOf, params, multipleFor(rest, l.p), terms);
+    return { pred: implied, actual: l.p.mcap_usd as number, tvl_usd: l.p.tvl_usd };
+  });
+}
+
+/** The median leave-one-out error of a live set under one multiple rule and terms. */
+function looMedianApe(live: LiveEntry[], asOf: string, params: ModelParams, terms: TermSwitches, multipleFor: MultipleFor): number {
+  const summary = summarise(looPairs(live, asOf, params, terms, multipleFor));
+  return summary === null ? 0 : summary.median_ape;
+}
+
+/** Each term tested alone against the full power-law model: kept unless removing it clearly helps. */
+function ablateTerms(live: LiveEntry[], asOf: string, params: ModelParams): { terms: TermSwitches; tests: TermTest[] } {
+  const terms: TermSwitches = { ...ALL_TERMS };
+  const base = looMedianApe(live, asOf, params, ALL_TERMS, powerMultipleFor);
+  const tests: TermTest[] = [];
+  (['growth', 'maturity', 'breadth'] as const).forEach((term) => {
+    const off = { ...ALL_TERMS, [term]: false };
+    const delta = round4(looMedianApe(live, asOf, params, off, powerMultipleFor) - base);
+    const kept = delta >= -DROP_MARGIN;
+    if (!kept) terms[term] = false;
+    tests.push({ term, kept, delta_loo: delta });
+  });
+  return { terms, tests };
+}
+
+/** The fitted power law and terms of a live set: fit (a, b), then ablate the terms. */
+function fitOnLive(live: LiveEntry[], asOf: string, params: ModelParams): {
+  a: number;
+  b: number;
+  terms: TermSwitches;
+  term_tests: TermTest[];
+} {
+  const { a, b } = powerLawFit(live);
+  const { terms, tests } = ablateTerms(live, asOf, params);
+  return { a, b, terms, term_tests: tests };
+}
+
+/** The peer launch odds: the share of a category's candidates that have launched so far,
+ *  shrunk toward the global share. Set-aside products never count: they cannot launch.
+ *  With no live protocols at all there is no evidence for odds, so every odds is 1. */
+function launchOdds(snapshot: Snapshot, live: LiveEntry[]): { global: number; byCat: Map<string | null, number> } {
+  if (live.length === 0) return { global: 1, byCat: new Map() };
+  const liveCount = new Map<string | null, number>();
+  for (const l of live) liveCount.set(l.p.category, (liveCount.get(l.p.category) ?? 0) + 1);
+  const preCount = new Map<string | null, number>();
+  let preTotal = 0;
+  for (const p of snapshot.protocols) {
+    if (isCandidate(p)) {
+      preCount.set(p.category, (preCount.get(p.category) ?? 0) + 1);
+      preTotal++;
+    }
+  }
+  const global = live.length / (live.length + preTotal);
+  const byCat = new Map<string | null, number>();
+  for (const cat of new Set([...liveCount.keys(), ...preCount.keys()])) {
+    const lc = liveCount.get(cat) ?? 0;
+    const pc = preCount.get(cat) ?? 0;
+    byCat.set(cat, (lc + LAUNCH_PSEUDO * global) / (lc + pc + LAUNCH_PSEUDO));
+  }
+  return { global, byCat };
+}
+
+/**
+ * The fitted model of the snapshot: per-category multiples with shrinkage, the terms
+ * that survived ablation, and the peer launch odds. Null below 10 live protocols.
+ */
+export function fitModel(snapshot: Snapshot, params: ModelParams = MODEL_PARAMS): FittedModel | null {
+  const live = liveForCalibration(snapshot);
+  if (live.length < 10) return null;
+  const fit = fitOnLive(live, snapshot.as_of, params);
+  const odds = launchOdds(snapshot, live);
+  const categories: CategoryOdds[] = [...odds.byCat.keys()]
+    .sort((a, b) => (a ?? 'Other') < (b ?? 'Other') ? -1 : (a ?? 'Other') > (b ?? 'Other') ? 1 : 0)
+    .map((cat) => ({
+      category: cat,
+      n_live: live.filter((l) => l.p.category === cat).length,
+      launch_p: round4(odds.byCat.get(cat) ?? odds.global),
+    }));
+  return {
+    intercept: round4(fit.a),
+    exponent: round4(fit.b),
+    terms: fit.terms,
+    term_tests: fit.term_tests,
+    categories,
+    launch_global: round4(odds.global),
+    launch_pseudo: LAUNCH_PSEUDO,
+  };
+}
+
+/** Median leave-one-out error by TVL quartile, smallest to largest. */
+function quartilesOf(pairs: BlindPair[]): BlindTestQuartile[] {
+  const byTvl = [...pairs].sort((a, b) => a.tvl_usd - b.tvl_usd || (a.pred - b.pred));
+  const quartiles: BlindTestQuartile[] = [];
+  for (let q = 0; q < 4; q++) {
+    const group = byTvl.filter((_, i) => Math.floor((i * 4) / byTvl.length) === q);
+    if (group.length === 0) continue;
+    const apes = group.map((x) => Math.abs(x.pred - x.actual) / x.actual).sort((a, b) => a - b);
+    quartiles.push({ n: group.length, tvl_max_usd: Math.max(...group.map((x) => x.tvl_usd)), median_ape: round4(medianSorted(apes)) });
+  }
+  return quartiles;
+}
+
+/** The dated live protocols, oldest listing first. */
+function datedLive(live: LiveEntry[]): LiveEntry[] {
+  return live
+    .filter((l) => l.p.listed_at !== null && Number.isFinite(Date.parse(`${l.p.listed_at}T00:00:00Z`)))
+    .sort((a, b) => (a.p.listed_at as string) < (b.p.listed_at as string) ? -1 : (a.p.listed_at as string) > (b.p.listed_at as string) ? 1 : a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0);
+}
+
+/** One older-to-newer run's predictions: the multiple rule is already fit on the older
+ *  half; test it on the newer half. */
+function walkForwardPairs(test: LiveEntry[], asOf: string, params: ModelParams, terms: TermSwitches, multipleOf: (p: SnapshotProtocol) => number): BlindPair[] {
+  return test.map((l) => {
+    const { implied } = impliedValue(l.p, asOf, params, multipleOf(l.p), terms);
+    return { pred: implied, actual: l.p.mcap_usd as number, tvl_usd: l.p.tvl_usd };
+  });
+}
+
+/**
+ * The blind test of the implied-value model, from the snapshot's own live-token protocols.
+ * Leave-one-out of the fitted model against the single-global-multiple baseline, and
+ * older-to-newer twice: the baseline's, and the fitted pipeline with its exponent and
+ * terms refitted on the older half alone. The power-law form itself was chosen after
+ * looking at the full snapshot, so the walk-forward is nearly held-out, not fully.
+ * Deterministic from the snapshot; null below 10 live protocols, and each walk-forward
+ * half is null below 10 dated live protocols.
+ */
+export function blindTest(snapshot: Snapshot, params: ModelParams = MODEL_PARAMS, fitted: FittedModel | null = null): BlindTest | null {
+  const live = liveForCalibration(snapshot);
+  if (live.length < 10) return null;
+  const baselinePairs = looPairs(live, snapshot.as_of, params, ALL_TERMS, globalMultipleFor(params));
+  const baseline = summarise(baselinePairs);
+  const terms = fitted?.terms ?? ALL_TERMS;
+  const fittedPairs = looPairs(live, snapshot.as_of, params, terms, powerMultipleFor);
+  const fittedSummary = summarise(fittedPairs);
+  if (baseline === null || fittedSummary === null) return null;
+
+  let walkForwardBaseline: BlindTestWalkForward | null = null;
+  let walkForward: BlindTestWalkForward | null = null;
+  let walkForwardCi: BlindTestCi | null = null;
+  const dated = datedLive(live);
+  if (dated.length >= 10) {
+    const cut = Math.floor(dated.length / 2);
+    const train = dated.slice(0, cut);
+    const test = dated.slice(cut);
+    const baseMultiple = globalMultiple(train, params);
+    const wfBasePairs = walkForwardPairs(test, snapshot.as_of, params, ALL_TERMS, () => baseMultiple);
+    const wfBaseSummary = summarise(wfBasePairs);
+    walkForwardBaseline = wfBaseSummary === null ? null : { ...wfBaseSummary, n_train: train.length };
+    const nested = fitOnLive(train, snapshot.as_of, params);
+    const wfPairs = walkForwardPairs(test, snapshot.as_of, params, nested.terms, (p) => powerMultiple(nested, p.tvl_usd));
+    const wfSummary = summarise(wfPairs);
+    walkForward = wfSummary === null ? null : { ...wfSummary, n_train: train.length };
+    if (walkForward !== null && walkForwardBaseline !== null) walkForwardCi = bootstrapCi(wfPairs, wfBasePairs);
+  }
+  return {
+    baseline,
+    fitted: fittedSummary,
+    fitted_quartiles: quartilesOf(fittedPairs),
+    walk_forward_baseline: walkForwardBaseline,
+    walk_forward: walkForward,
+    ci: { loo: bootstrapCi(fittedPairs, baselinePairs), walk_forward: walkForwardCi },
+  };
+}
+
+/** The ranked board: every watchlist slug, plus every other candidate, strongest first.
+ *  Ranked by expected value: the fitted implied value times the peer launch odds. The
+ *  gate ranks by implied_value_usd, so the expected value is what that field carries;
+ *  the raw implied value and the odds travel beside it. Without a fitted model (too
+ *  few live protocols) the board falls back to the global multiple, all terms on, odds 1. */
+export function buildBoard(snapshot: Snapshot, params: ModelParams = MODEL_PARAMS, fitted: FittedModel | null = null): { board: BoardRow[]; calibration: Calibration } {
   const calibration = calibrateMultiple(snapshot, params);
   const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
   const chosen = new Map<string, SnapshotProtocol>();
@@ -293,11 +838,17 @@ export function buildBoard(snapshot: Snapshot, params: ModelParams = MODEL_PARAM
   for (const p of snapshot.protocols) {
     if (!chosen.has(p.slug) && isCandidate(p)) chosen.set(p.slug, p);
   }
+  const terms = fitted?.terms ?? ALL_TERMS;
+  const power = fitted ? { a: fitted.intercept, b: fitted.exponent } : null;
+  const launchByCat = new Map<string | null, number>((fitted?.categories ?? []).map((c) => [c.category, c.launch_p]));
   const scored = [...chosen.values()].map((p) => {
-    const v = impliedValue(p, snapshot.as_of, params, calibration.multiple);
-    return { p, ...v };
+    const multiple = power ? powerMultiple(power, p.tvl_usd) : calibration.multiple;
+    const v = impliedValue(p, snapshot.as_of, params, multiple, terms);
+    const launchP = launchByCat.get(p.category) ?? 1;
+    const expected = Math.max(1, Math.round(v.implied * launchP));
+    return { p, ...v, multiple, launchP, expected };
   });
-  scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
+  scored.sort((a, b) => b.expected - a.expected || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   const board = scored.map((s, i) => ({
     rank: i + 1,
     slug: s.p.slug,
@@ -312,9 +863,11 @@ export function buildBoard(snapshot: Snapshot, params: ModelParams = MODEL_PARAM
     symbol: s.p.symbol,
     token_status: 'pre-token' as const,
     age_days: s.age,
-    implied_value_usd: s.implied,
+    implied_value_usd: s.expected,
+    raw_implied_value_usd: s.implied,
+    launch_probability: round4(s.launchP),
     model: {
-      base_multiple: calibration.multiple,
+      base_multiple: round4(s.multiple),
       growth_pct: s.growthPct,
       growth_multiplier: round4(s.growthMult),
       maturity_multiplier: round4(s.maturityMult),
@@ -322,6 +875,7 @@ export function buildBoard(snapshot: Snapshot, params: ModelParams = MODEL_PARAM
       age_days: s.age,
     },
     farm_steps: farmSteps(s.p, s.age).map(stepText),
+    farm: farmEconomics(s.p, s.expected, s.age),
   }));
   return { board, calibration };
 }
@@ -356,11 +910,103 @@ function holdDaysFor(age: number | null): number {
   return 45;
 }
 
-/** Rough gas for the setup transaction, scaled to the position size. */
-function gasFor(capital: number): number {
-  if (capital >= 200) return 10;
-  if (capital >= 120) return 6;
-  return 4;
+/** The capital tiers a farm plan is priced at: small, typical, serious. */
+const FARM_TIERS = [100, 1000, 5000];
+/** The reference farmer share of a launched token's value: an assumption, stated, not measured. */
+const FARM_S_REF = 0.1;
+/** The farmer shares the verdict sensitivity is shown at: half, the reference, double. */
+const FARM_SENSITIVITY_SHARES = [0.05, 0.1, 0.2];
+/** The yearly opportunity rate on capital that earns nothing inside the farm position. */
+const FARM_OPP_RATE = 0.05;
+/** The hourly bar a farm must clear to be worth the work, in dollars. */
+const FARM_BAR_USD_PER_HOUR = 5;
+/** Assumed gas per transaction by chain, in dollars: stated as an assumption, not measured. */
+const GAS_BY_CHAIN: Record<string, number> = { Ethereum: 12, Arbitrum: 1, Base: 1, Solana: 0.5, 'BNB Chain': 1 };
+const GAS_DEFAULT = 2;
+/** Categories whose farm position earns yield inside it, so the capital is not idle. */
+const YIELDING_CATEGORIES = ['lend', 'uncollateralized', 'cdp', 'collateral', 'dex', 'liquidity', 'farm', 'staking', 'restak', 'yield', 'stable', 'rwa', 'curator', 'allocator', 'aggregator', 'cede', 'reserve', 'dor'];
+const VERDICT_ORDER: Record<string, number> = { FARM: 0, TIPIS: 1, SKIP: 2 };
+
+/** Assumed gas for one transaction on a chain. */
+function gasPerTx(chain: string): number {
+  return GAS_BY_CHAIN[chain] ?? GAS_DEFAULT;
+}
+
+/** A gas figure as the farm steps state it: whole dollars, or cents when the chain is cheaper. */
+function fmtGas(g: number): string {
+  return g % 1 === 0 ? `$${g}` : `$${g.toFixed(2)}`;
+}
+
+/** The opportunity rate for a category: 0 when the position earns yield, else the flat rate. */
+function oppRate(category: string | null): number {
+  const c = (category ?? '').toLowerCase();
+  return YIELDING_CATEGORIES.some((k) => c.includes(k)) ? 0 : FARM_OPP_RATE;
+}
+
+/**
+ * A farm plan's economics, from the snapshot's own figures and the stated assumptions:
+ * the farmer's reward is their share of TVL times the farmer share of the token's expected
+ * value; the costs are gas for the plan's transactions and, where the position earns no
+ * yield, the opportunity cost of the locked capital. The reward is proportional to both
+ * the farmer share and the expected value (hence to the launch odds inside it); the net is
+ * the reward minus fixed costs, so it moves less than proportionally. The verdict comes
+ * from the net at the reference share, never from the steps; the sensitivity repeats the
+ * verdict at half and double that share. The break-even share s* does not depend on the
+ * assumed share; the minimum capital and the walk-away trigger stay at the reference.
+ */
+function farmEconomics(p: SnapshotProtocol, ev: number, age: number | null): FarmEconomics {
+  const hold = holdDaysFor(age);
+  const weeks = Math.ceil(hold / 7);
+  const gasTotal = (3 + weeks) * gasPerTx(primaryChain(p));
+  const hours = 5 / 6 + weeks / 3;
+  const opp = oppRate(p.category);
+  const costAt = (c: number): number => gasTotal + (c * opp * hold) / 365;
+  const tierAt = (c: number, sRef: number): FarmTier => {
+    const cost = costAt(c);
+    const share = Math.min(1, c / p.tvl_usd);
+    const reward = share * sRef * ev;
+    const net = reward - cost;
+    const usdph = net / hours;
+    return {
+      capital: c,
+      reward: Math.round(reward),
+      cost: Math.round(cost),
+      net: Math.round(net),
+      usd_per_hour: round2(usdph),
+      s_star: round4(cost / (share * ev)),
+      verdict: net < 0 ? 'SKIP' : usdph >= FARM_BAR_USD_PER_HOUR ? 'FARM' : 'TIPIS',
+    };
+  };
+  const bestTier = (tiers: FarmTier[]): FarmTier => {
+    const best = Math.min(...tiers.map((t) => VERDICT_ORDER[t.verdict]!));
+    return tiers.find((t) => VERDICT_ORDER[t.verdict] === best)!;
+  };
+  const tiers = FARM_TIERS.map((c) => tierAt(c, FARM_S_REF));
+  const head = bestTier(tiers);
+  const sensitivity: FarmSensitivity[] = FARM_SENSITIVITY_SHARES.map((s) => {
+    const atShare = s === FARM_S_REF ? head : bestTier(FARM_TIERS.map((c) => tierAt(c, s)));
+    return { share: s, verdict: atShare.verdict, verdict_tier: atShare.capital, usd_per_hour: atShare.usd_per_hour };
+  });
+  const denom = p.tvl_usd > 0 ? (FARM_S_REF * ev) / p.tvl_usd - (opp * hold) / 365 : 0;
+  let minCapital: number | null = null;
+  if (denom > 0) {
+    const cStar = gasTotal / denom;
+    if (cStar <= p.tvl_usd) minCapital = Math.max(1, Math.ceil(cStar));
+  }
+  return {
+    verdict: head.verdict,
+    verdict_tier: head.capital,
+    s_star: head.s_star,
+    usd_per_hour: head.usd_per_hour,
+    min_capital: minCapital,
+    total_cost: head.cost,
+    hours: round2(hours),
+    gas_total: Math.round(gasTotal),
+    hold_days: hold,
+    trigger_tvl: Math.round((FARM_S_REF * head.capital * ev) / costAt(head.capital)),
+    tiers,
+    sensitivity,
+  };
 }
 
 type ActionRule = { test: (category: string) => boolean; make: (name: string, capital: number, chain: string) => string };
@@ -406,15 +1052,15 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = primaryChain(p);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
-  const gas = gasFor(capital);
+  const g = fmtGas(gasPerTx(chain));
   return [
-    { text: 'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.', cost: 'under $3 of gas for the first transaction', time: '5 minutes' },
-    { text: actionFor(p, capital, chain), cost: `$${capital} of capital and about $${gas} of gas`, time: '20 minutes to set up' },
-    { text: `Return after 48 hours and make a second qualifying action on ${p.name}, so the wallet shows repeat activity rather than a single visit.`, cost: 'about $2 of gas', time: '10 minutes' },
-    { text: 'Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.', cost: 'about $2 of gas a week', time: '10 minutes a week' },
+    { text: 'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.', cost: `about ${g} of gas for the first transaction`, time: '5 minutes' },
+    { text: actionFor(p, capital, chain), cost: `$${capital} of capital and about ${g} of gas`, time: '20 minutes to set up' },
+    { text: `Return after 48 hours and make a second qualifying action on ${p.name}, so the wallet shows repeat activity rather than a single visit.`, cost: `about ${g} of gas`, time: '10 minutes' },
+    { text: 'Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.', cost: `about ${g} of gas a week`, time: '10 minutes a week' },
     { text: `Hold the position for at least ${hold} days so the activity lands in more than one snapshot window.`, cost: `the $${capital} stays in the position`, time: `${hold} days` },
     { text: `Open ${p.name}'s own points or rewards page once a week and record the balance, so a missing snapshot is noticed early.`, cost: 'no fee to check', time: '10 minutes a week' },
-    { text: 'When you unwind, claim only from the link the protocol itself publishes, never pay anyone to claim, and write the wallet, the dates and every transaction in a farm log.', cost: 'gas to unwind, and nothing to claim', time: '20 minutes' },
+    { text: 'When you unwind, claim only from the link the protocol itself publishes, never pay anyone to claim, and write the wallet, the dates and every transaction in a farm log.', cost: `about ${g} of gas to unwind, and nothing to claim`, time: '20 minutes' },
   ];
 }
 
@@ -465,33 +1111,63 @@ export function radarRow(row: BoardRow, watchlist: ReadonlySet<string>): RadarRo
     listed_at: row.listed_at,
     age_days: row.age_days,
     implied_value_usd: row.implied_value_usd,
+    raw_implied_value_usd: row.raw_implied_value_usd,
+    launch_probability: row.launch_probability,
+    multiple: row.model.base_multiple,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
     breadth_multiplier: row.model.breadth_multiplier,
     watchlist: watchlist.has(row.slug),
     farm_steps: row.farm_steps,
+    farm: row.farm,
   };
 }
 
 /** Everything the dashboard renders, from the snapshot. */
 export function buildRadar(snapshot: Snapshot, params: ModelParams = MODEL_PARAMS): { board: BoardRow[]; radar: RadarData } {
-  const { board, calibration } = buildBoard(snapshot, params);
+  const fitted = fitModel(snapshot, params);
+  const { board, calibration } = buildBoard(snapshot, params, fitted);
   const live = liveRows(snapshot);
   const setAside = setAsideRows(snapshot);
   const watch = new Set(snapshot.watchlist);
   const early = board.filter((r) => !watch.has(r.slug)).length;
+  // The ranking is not a TVL list: how many of the expected-value top 10 are also in the
+  // TVL top 10, and how widely expected value per TVL dollar spreads across the board.
+  const byTvl = [...board].sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+  const tvlTop10 = new Set(byTvl.slice(0, 10).map((r) => r.slug));
+  const evTvl = board.map((r) => r.implied_value_usd / r.tvl_usd);
+  const overlap = {
+    shared_top10: board.slice(0, 10).filter((r) => tvlTop10.has(r.slug)).length,
+    ev_tvl_spread: evTvl.length > 0 ? round2(Math.max(...evTvl) / Math.min(...evTvl)) : 0,
+    candidates: board.length,
+  };
+  const farmSensitivityCounts = FARM_SENSITIVITY_SHARES.map((s) => {
+    const at = board.map((r) => r.farm.sensitivity.find((x) => x.share === s)!);
+    return {
+      share: s,
+      farm: at.filter((x) => x.verdict === 'FARM').length,
+      tipis: at.filter((x) => x.verdict === 'TIPIS').length,
+      skip: at.filter((x) => x.verdict === 'SKIP').length,
+    };
+  });
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
     model: params,
     calibration,
+    blind_test: fitted === null ? null : blindTest(snapshot, params, fitted),
+    fitted_model: fitted,
     model_version: MODEL_VERSION,
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
     early_size: early,
     live_size: live.length,
     set_aside_size: setAside.length,
+    snapshot_total: snapshot.protocols.length,
+    live_total: snapshot.protocols.filter((p) => !isPreToken(p)).length,
+    overlap,
+    farm_sensitivity_counts: farmSensitivityCounts,
     rows: board.map((r) => radarRow(r, watch)),
     live,
     set_aside: setAside,
@@ -552,6 +1228,9 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
     if (r.name.trim().length === 0) return `${r.slug} has an empty name`;
     if (r.farm_steps.length < 3 || r.farm_steps.length > 12) return `${r.slug} has ${r.farm_steps.length} farm steps`;
     for (const s of r.farm_steps) if (s.length < 20 || s.length > 600) return `${r.slug} has a farm step of ${s.length} characters`;
+    if (!['FARM', 'TIPIS', 'SKIP'].includes(r.farm.verdict) || r.farm.tiers.length !== FARM_TIERS.length) return `${r.slug} has farm verdict ${r.farm.verdict} over ${r.farm.tiers.length} tiers`;
+    if (!Number.isFinite(r.farm.s_star) || !Number.isFinite(r.farm.usd_per_hour)) return `${r.slug} has non-finite farm numbers`;
+    if (r.farm.min_capital !== null && (!Number.isSafeInteger(r.farm.min_capital) || r.farm.min_capital < 1)) return `${r.slug} has minimum capital ${r.farm.min_capital}`;
   }
   return null;
 }

@@ -44,6 +44,21 @@ const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
 const { board, radar } = buildRadar(snapshot);
 const issue = boardIssue(board, snapshot);
 if (issue !== null) fail(`the model wrote a board the gate refuses: ${issue}`, 1);
+const bt = radar.blind_test;
+const fm = radar.fitted_model;
+const fitLine =
+  fm === null
+    ? 'token-launch-radar: fitted model: too few live protocols to fit\n'
+    : `token-launch-radar: fitted model power-law exponent=${fm.exponent} terms kept: ${(['growth', 'maturity', 'breadth'] as const).filter((t) => fm.terms[t]).join('+') || 'none'} dropped: ${(['growth', 'maturity', 'breadth'] as const).filter((t) => !fm.terms[t]).join(', ') || 'none'} launch odds global ${(fm.launch_global * 100).toFixed(0)}%\n`;
+const btLine =
+  bt === null
+    ? 'token-launch-radar: blind test: too few live protocols to test\n'
+    : `token-launch-radar: blind test LOO median error fitted ${(bt.fitted.median_ape * 100).toFixed(1)}% vs global ${(bt.baseline.median_ape * 100).toFixed(1)}% (n=${bt.fitted.n}, within 2x ${(bt.fitted.within_2x * 100).toFixed(0)}%)` +
+      (bt.walk_forward === null || bt.walk_forward_baseline === null
+        ? ', walk-forward: too few dated protocols\n'
+        : `, walk-forward median error fitted ${(bt.walk_forward.median_ape * 100).toFixed(1)}% vs global ${(bt.walk_forward_baseline.median_ape * 100).toFixed(1)}% (train ${bt.walk_forward.n_train}, test ${bt.walk_forward.n})\n`);
+const farmLine = `token-launch-radar: farm verdicts (best tier): ${board.filter((r) => r.farm.verdict === 'FARM').length} FARM / ${board.filter((r) => r.farm.verdict === 'TIPIS').length} TIPIS / ${board.filter((r) => r.farm.verdict === 'SKIP').length} SKIP\n`;
+const snapLine = `token-launch-radar: snapshot accounted for: ${radar.snapshot_total} = ${radar.board_size} candidates + ${radar.set_aside_size} set aside + ${radar.live_total} live token (${radar.calibration.protocols} calibrate, ${radar.live_size} shown)\n`;
 
 /** Copy one directory's top-level regular files into `to`, skipping dot-names. */
 function copyTopLevel(from: string, to: string): string[] {
@@ -75,7 +90,11 @@ for (const name of shots) {
 writeFileSync(join(outDir, 'dossier.json'), buildDossier(outDir, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: DASHBOARD_CAPS }));
 
 process.stdout.write(
-  `token-launch-radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} candidates ranked, ${radar.live_size} live and ${radar.set_aside_size} set aside\n` +
+  `token-launch-radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} candidates ranked, ${radar.live_total} live token (${radar.live_size} shown) and ${radar.set_aside_size} set aside\n` +
     `token-launch-radar: calibrated multiple ${radar.calibration.multiple} from ${radar.calibration.protocols} live protocols (p25 ${radar.calibration.p25}, p75 ${radar.calibration.p75})\n` +
+    snapLine +
+    fitLine +
+    btLine +
+    farmLine +
     `token-launch-radar: wrote ${join(outDir, 'board.json')}, ${join(outDir, 'data.js')}, ${join(outDir, 'dashboard')} (${dashboardFiles.length} files), ${join(outDir, 'screenshots')} (${shots.length} images) and ${join(outDir, 'dossier.json')}\n`,
 );

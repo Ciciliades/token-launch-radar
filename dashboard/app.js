@@ -304,6 +304,13 @@
 
   function lede() {
     var bt = DATA.blind_test;
+    var byTvlRows = DATA.rows.slice().sort(function (a, b) { return b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0); });
+    var tvlRank = {};
+    byTvlRows.forEach(function (r, i) { tvlRank[r.slug] = i + 1; });
+    var jump = null;
+    DATA.rows.slice(0, 10).forEach(function (r) { var d = tvlRank[r.slug] - r.rank; if (!jump || d > jump.d) jump = { d: d, name: r.name, tr: tvlRank[r.slug] }; });
+    var jumpText = jump && jump.d > 0 ? ' Biggest jump: ' + jump.name + ' is #' + jump.tr + ' by TVL.' : '';
+    var overlapText = 'Top 10 by expected value vs top 10 by TVL; ' + (10 - DATA.overlap.shared_top10) + ' of the EV top 10 are not in the TVL top 10. EV/TVL spans ' + DATA.overlap.ev_tvl_spread.toFixed(1) + '× across ' + DATA.overlap.candidates + ' candidates.' + jumpText;
     var chips;
     if (bt && bt.ci) {
       var loo = bt.ci.loo;
@@ -311,23 +318,23 @@
       chips = [
         el('div', { class: 'chip' },
           el('b', { text: pct1(bt.fitted.median_ape) + ' ' + ciText(loo.fitted_median) }),
-          el('span', { text: 'Leave-one-out error (implied value), fitted vs ' + pct1(bt.baseline.median_ape) + ' global (n=' + bt.fitted.n + ') \u2014 ' + shortLabel(loo.median_label) + '.' })),
+          el('span', { text: 'Leave-one-out error (implied value), fitted vs ' + pct1(bt.baseline.median_ape) + ' global (n=' + bt.fitted.n + ') \u2014 ' + shortLabel(loo.median_label) + '. Within 2×: ' + pct1(bt.fitted.within_2x) + ' vs ' + pct1(bt.baseline.within_2x) + ' — ' + shortLabel(loo.within_label) + '.' })),
         wf && bt.walk_forward && bt.walk_forward_baseline
           ? el('div', { class: 'chip' },
               el('b', { text: pct1(bt.walk_forward.median_ape) + ' ' + ciText(wf.fitted_median) }),
-              el('span', { text: 'Walk-forward, older to newer, vs ' + pct1(bt.walk_forward_baseline.median_ape) + ' global (test n=' + bt.walk_forward.n + ') \u2014 ' + shortLabel(wf.median_label) + '.' }))
+              el('span', { text: 'Walk-forward, older to newer, vs ' + pct1(bt.walk_forward_baseline.median_ape) + ' global (test n=' + bt.walk_forward.n + ') \u2014 ' + shortLabel(wf.median_label) + '. Within 2×: ' + pct1(bt.walk_forward.within_2x) + ' vs ' + pct1(bt.walk_forward_baseline.within_2x) + ' — ' + shortLabel(wf.within_label) + '.' }))
           : el('div', { class: 'chip' }, el('b', { text: '\u2014' }), el('span', { text: 'Walk-forward: too few dated protocols.' })),
         el('div', { class: 'chip' },
           el('b', { text: DATA.snapshot_total + ' = ' + DATA.board_size + ' + ' + DATA.set_aside_size + ' + ' + DATA.live_total }),
           el('span', { text: 'Candidates + set aside + live token. Watchlist ' + DATA.watchlist_size + ' / ' + DATA.watchlist_size + ' covered; ' + DATA.calibration.protocols + ' live calibrate.' })),
         el('div', { class: 'chip' },
           el('b', { text: DATA.overlap.shared_top10 + ' of 10 shared' }),
-          el('span', { text: 'Top 10 by expected value vs top 10 by TVL; EV/TVL spans ' + DATA.overlap.ev_tvl_spread.toFixed(1) + '\u00d7 across ' + DATA.overlap.candidates + ' candidates.' }))
+          el('span', { text: overlapText }))
       ];
     } else {
       chips = [
         el('div', { class: 'chip' }, el('b', { text: DATA.snapshot_total + ' = ' + DATA.board_size + ' + ' + DATA.set_aside_size + ' + ' + DATA.live_total }), el('span', { text: 'Snapshot accounted for: candidates + set aside + live token.' })),
-        el('div', { class: 'chip' }, el('b', { text: DATA.overlap.shared_top10 + ' of 10 shared' }), el('span', { text: 'Top 10 by expected value vs top 10 by TVL; EV/TVL spans ' + DATA.overlap.ev_tvl_spread.toFixed(1) + '\u00d7 across ' + DATA.overlap.candidates + ' candidates.' }))
+        el('div', { class: 'chip' }, el('b', { text: DATA.overlap.shared_top10 + ' of 10 shared' }), el('span', { text: overlapText }))
       ];
     }
     var sens = DATA.farm_sensitivity_counts;
@@ -434,7 +441,7 @@
           el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((r.effectiveImplied / max) * 100)) + '%' })),
           el('span', { class: 'num', text: fmtUsd(r.effectiveImplied) })
         )),
-        el('td', null, el('span', { class: 'pill pill-' + r.farm.verdict.toLowerCase(), text: r.farm.verdict === 'SKIP' ? 'SKIP' : r.farm.verdict + ' · ' + fmtUsd(r.farm.verdict_tier) }))
+        el('td', null, el('span', { class: 'pill pill-' + r.farm.verdict.toLowerCase(), text: r.farm.verdict === 'SKIP' ? 'SKIP' : r.farm.verdict + ' · ' + fmtUsd(r.farm.verdict_tier) + (r.farm.sensitivity && r.farm.sensitivity[0] && r.farm.sensitivity[0].verdict === 'FARM' ? ' · 5%' : '') }))
       );
       tbody.appendChild(tr);
     });
@@ -662,8 +669,22 @@
         multRow('Maturity', m.maturity, 1.05),
         multRow('Breadth', m.breadth, 1.15)
       ),
+      el('p', { class: 'sub', text: 'Value build-up: TVL ' + fmtUsd(row.tvl_usd) + ' × multiple ' + row.multiple.toFixed(3) + ' × growth ' + row.growth_multiplier.toFixed(3) + ' × maturity ' + row.maturity_multiplier.toFixed(3) + ' × breadth ' + row.breadth_multiplier.toFixed(3) + ' = implied ' + fmtUsd(row.raw_implied_value_usd) + '; × launch odds ' + Math.round(row.launch_probability * 100) + '% = expected value ' + fmtUsd(row.implied_value_usd) + '.' }),
       el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every candidate. The page recomputes this row as ' + fmtUsd(check) + (check === row.implied_value_usd ? ', the same number the ranked board carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' })
     ));
+    var peers = (DATA.live_all || []).filter(function (l) { return l.category === row.category; })
+      .sort(function (a, b) { return Math.abs(Math.log(a.tvl_usd / row.tvl_usd)) - Math.abs(Math.log(b.tvl_usd / row.tvl_usd)) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0); })
+      .slice(0, 4);
+    if (peers.length >= 2) {
+      dialog.appendChild(el('section', { class: 'detail-section' },
+        el('h3', { text: 'Launched peers, nearest TVL' }),
+        el('p', { class: 'sub', text: 'Actual market caps of live-token ' + (row.category || 'Other') + ' protocols closest in TVL, for scale. The fit uses all ' + DATA.calibration.protocols + ' live protocols, not only these.' }),
+        el('div', { class: 'table-wrap' }, el('table', null,
+          el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Peer' }), el('th', { scope: 'col', text: 'TVL' }), el('th', { scope: 'col', text: 'Market cap' }), el('th', { scope: 'col', text: '× TVL' }))),
+          el('tbody', null, peers.map(function (l) { return el('tr', null, el('td', { text: l.name }), el('td', { class: 'num', text: fmtUsd(l.tvl_usd) }), el('td', { class: 'num', text: fmtUsd(l.mcap_usd) }), el('td', { class: 'num', text: (l.mcap_usd / l.tvl_usd).toFixed(2) })); }))
+        ))
+      ));
+    }
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm plan' }),
       el('ol', { class: 'steps' }, row.farm_steps.map(function (s) {
@@ -687,7 +708,7 @@
     });
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm economics' }),
-      el('p', { class: 'sub', text: farm.verdict + ' at ' + fmtUsd(farm.verdict_tier) + ': break-even share ' + fmtShare(farm.s_star) + ', ' + fmtUsdph(farm.usd_per_hour) + ' of active work (' + farm.hours + ' h over a ' + farm.hold_days + '-day hold), minimum capital ' + (farm.min_capital === null ? 'none (no capital breaks even)' : fmtUsd(farm.min_capital)) + ', costs ' + fmtUsd(farm.total_cost) + '.' + (state.sandboxActive ? ' These use the sandbox expected value.' : '') }),
+      el('p', { class: 'sub', text: farm.verdict + ' at ' + fmtUsd(farm.verdict_tier) + ': break-even share ' + fmtShare(farm.s_star) + ', ' + fmtUsdph(farm.usd_per_hour) + ' of active work (' + farm.hours + ' h over a ' + farm.hold_days + '-day hold), minimum capital ' + (farm.min_capital === null ? 'none (no capital breaks even)' : fmtUsd(farm.min_capital)) + ', costs ' + fmtUsd(farm.total_cost) + '.' + (farm.sensitivity && farm.sensitivity[0] && farm.sensitivity[0].verdict === 'FARM' ? ' Still FARM if farmers capture only 5% of the pool.' : '') + (state.sandboxActive ? ' These use the sandbox expected value.' : '') }),
       farm.sensitivity ? el('p', { class: 'sub', text: 'If farmers capture 5% / 10% / 20% of the pool: ' + farm.sensitivity.map(function (s) { return Math.round(s.share * 100) + '%: ' + s.verdict + ' \u00b7 ' + fmtUsdph(s.usd_per_hour) + ' at ' + fmtUsd(s.verdict_tier); }).join(' | ') + '.' }) : null,
       el('div', { class: 'table-wrap' }, el('table', null,
         el('thead', null, el('tr', null,

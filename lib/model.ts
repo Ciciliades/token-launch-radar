@@ -340,6 +340,7 @@ export interface RadarData {
   farm_sensitivity_counts: { share: number; farm: number; tipis: number; skip: number }[];
   rows: RadarRow[];
   live: LiveRow[];
+  live_all: { name: string; category: string | null; tvl_usd: number; mcap_usd: number }[];
   set_aside: SetAsideRow[];
 }
 
@@ -1170,6 +1171,11 @@ export function buildRadar(snapshot: Snapshot, params: ModelParams = MODEL_PARAM
     farm_sensitivity_counts: farmSensitivityCounts,
     rows: board.map((r) => radarRow(r, watch)),
     live,
+    // Every live-token protocol the model was fitted on, for the detail view's peer
+    // comparison. Display only: no board row, rank or verdict reads this list.
+    live_all: liveForCalibration(snapshot)
+      .map((l) => ({ name: l.p.name, category: l.p.category, tvl_usd: l.p.tvl_usd, mcap_usd: l.p.mcap_usd as number }))
+      .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
     set_aside: setAside,
   };
   return { board, radar };

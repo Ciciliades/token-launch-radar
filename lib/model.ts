@@ -88,7 +88,7 @@ export const MODEL_PARAMS: ModelParams = {
 };
 
 /** The model's version label, shown by the dashboard. */
-export const MODEL_VERSION = 'radar-5-powerlaw';
+export const MODEL_VERSION = 'radar-6-powerlaw-cat';
 
 /** How many live-token protocols the dashboard's comparables view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -158,6 +158,29 @@ export interface FittedModel {
   categories: CategoryOdds[];
   launch_global: number;
   launch_pseudo: number;
+  /** Per-category adjustment to the power law's multiple: the shrunk median log
+   *  residual of the category's live protocols (pseudo-count 16 toward zero). */
+  category_adj: { category: string | null; adj: number; n: number }[];
+  /** The logistic launch-odds model fitted on dated peers, or null when too few peers. */
+  odds_model: OddsModel | null;
+  /** Quantiles of the fitted model's leave-one-out log residuals (actual over predicted),
+   *  for the per-row printed range; null when too few live protocols. */
+  range_q: { q10: number; q25: number; q75: number; q90: number } | null;
+}
+
+/** The logistic launch-odds model: weights over standardised features (log TVL, 7-day
+ *  growth, log chain count, log age) plus one dummy per category, fitted by deterministic
+ *  gradient descent on dated peers (live-token protocols against launch candidates). */
+export interface OddsModel {
+  weights: number[];
+  mu: number[];
+  sd: number[];
+  cats: (string | null)[];
+  n_peers: number;
+  brier_cv: number;
+  brier_wf: number;
+  brier_base_cv: number;
+  brier_base_wf: number;
 }
 
 /**
@@ -261,6 +284,12 @@ export interface BoardRow {
   implied_value_usd: number;
   raw_implied_value_usd: number;
   launch_probability: number;
+  /** The printed range on the raw implied value (if a token launches), from the fitted
+   *  model's leave-one-out residuals; null when the model has no range quantiles. */
+  range_p25_usd: number | null;
+  range_p75_usd: number | null;
+  range_p10_usd: number | null;
+  range_p90_usd: number | null;
   model: {
     base_multiple: number;
     growth_pct: number;
@@ -288,6 +317,13 @@ export interface RadarRow {
   implied_value_usd: number;
   raw_implied_value_usd: number;
   launch_probability: number;
+  range_p25_usd: number | null;
+  range_p75_usd: number | null;
+  range_p10_usd: number | null;
+  range_p90_usd: number | null;
+  /** The rank range across 100 bootstrap refits of the value model (odds held fixed). */
+  rank_low: number;
+  rank_high: number;
   multiple: number;
   growth_multiplier: number;
   maturity_multiplier: number;
@@ -342,6 +378,32 @@ export interface RadarData {
   live: LiveRow[];
   live_all: { name: string; category: string | null; tvl_usd: number; mcap_usd: number }[];
   set_aside: SetAsideRow[];
+  /** Every snapshot protocol in exactly one named group, for the accounting bar. */
+  accounting: { group: string; n: number; note: string }[];
+  /** The held-out evidence tables the dashboard prints: per-term two-test results for the
+   *  value model and the odds, range coverage, and noise controls. */
+  evidence: Evidence | null;
+}
+
+/** One row of the value model's two-test table: typical miss (median of the larger of
+ *  predicted/actual and actual/predicted) leave-one-out and walk-forward. */
+export interface EvidenceTerm {
+  name: string;
+  loo_miss: number;
+  wf_miss: number;
+  kept: boolean;
+}
+
+export interface Evidence {
+  value_terms: EvidenceTerm[];
+  odds_terms: EvidenceTerm[];
+  odds_n_peers: number;
+  brier_cv: number;
+  brier_wf: number;
+  brier_base_cv: number;
+  brier_base_wf: number;
+  range_coverage: { loo_50: number; loo_80: number; wf_50: number; wf_80: number; width_50: number; width_80: number } | null;
+  rank_refits: number;
 }
 
 /** Why a snapshot cannot be scored. */
@@ -651,6 +713,57 @@ function globalMultipleFor(params: ModelParams): MultipleFor {
 /** The fitted model's multiple rule: the power law, refit per fold. */
 const powerMultipleFor: MultipleFor = (rest, p) => powerMultiple(powerLawFit(rest), p.tvl_usd);
 
+/** The category adjustment's shrinkage strength, in protocols: a stated prior, not a fit. */
+const CAT_ADJ_PSEUDO = 16;
+
+/** Per-category adjustments to the power law: the shrunk median log residual of each
+ *  category's live protocols, so a category the curve systematically under- or over-prices
+ *  is corrected by its own record, shrunk toward no adjustment when the category is thin. */
+function categoryAdj(live: LiveEntry[], fit: { a: number; b: number }): Map<string | null, number> {
+  const byCat = new Map<string | null, number[]>();
+  for (const l of live) {
+    const r = Math.log(l.p.mcap_usd as number) - Math.log(l.p.tvl_usd * powerMultiple(fit, l.p.tvl_usd));
+    const arr = byCat.get(l.p.category) ?? [];
+    arr.push(r);
+    byCat.set(l.p.category, arr);
+  }
+  const out = new Map<string | null, number>();
+  for (const [cat, arr] of byCat) {
+    const med = medianSorted([...arr].sort((x, y) => x - y));
+    out.set(cat, (arr.length / (arr.length + CAT_ADJ_PSEUDO)) * med);
+  }
+  return out;
+}
+
+/** The fitted model's multiple rule: the power law times the category adjustment, both
+ *  refit per fold, wide-guarded like the power law alone. */
+const fittedMultipleFor: MultipleFor = (rest, p) => {
+  const fit = powerLawFit(rest);
+  const adj = categoryAdj(rest, fit).get(p.category) ?? 0;
+  return Math.min(MULTIPLE_GUARD_CAP, Math.max(MULTIPLE_GUARD_FLOOR, powerMultiple(fit, p.tvl_usd) * Math.exp(adj)));
+};
+
+/** The typical miss of predictions: the median of the larger of predicted/actual and
+ *  actual/predicted, so a miss by a factor counts the same in either direction. */
+function typicalMiss(pairs: BlindPair[]): number {
+  if (pairs.length === 0) return 0;
+  return medianSorted(pairs.map((x) => Math.max(x.pred / x.actual, x.actual / x.pred)).sort((a, b) => a - b));
+}
+
+/** Walk-forward pairs under one multiple rule and terms: fit on the older half of the
+ *  dated live protocols, score the newer half. */
+function wfPairsOf(live: LiveEntry[], asOf: string, params: ModelParams, terms: TermSwitches, multipleFor: MultipleFor): BlindPair[] {
+  const dated = datedLive(live);
+  if (dated.length < 10) return [];
+  const cut = Math.floor(dated.length / 2);
+  const train = dated.slice(0, cut);
+  const test = dated.slice(cut);
+  return test.map((l) => {
+    const { implied } = impliedValue(l.p, asOf, params, multipleFor(train, l.p), terms);
+    return { pred: implied, actual: l.p.mcap_usd as number, tvl_usd: l.p.tvl_usd };
+  });
+}
+
 /** Leave-one-out predictions of a live set under one multiple rule and terms: each
  *  protocol predicted from the others alone, so no protocol is ever tested on a
  *  fit it helped make. */
@@ -683,16 +796,47 @@ function ablateTerms(live: LiveEntry[], asOf: string, params: ModelParams): { te
   return { terms, tests };
 }
 
+/** The second test a term must pass: added cumulatively on the fitted rule (power law
+ *  plus category adjustment), it must not worsen the typical miss leave-one-out nor
+ *  walk-forward. A term that passes the median-error ablation but fails here is dropped:
+ *  the two tests disagree, so the term is unproven, not kept. */
+function twoTestTerms(live: LiveEntry[], asOf: string, params: ModelParams): TermSwitches {
+  const none: TermSwitches = { growth: false, maturity: false, breadth: false };
+  const kept: TermSwitches = { ...none };
+  let prevLoo = typicalMiss(looPairs(live, asOf, params, none, fittedMultipleFor));
+  let prevWf = typicalMiss(wfPairsOf(live, asOf, params, none, fittedMultipleFor));
+  for (const term of ['growth', 'maturity', 'breadth'] as const) {
+    const trial = { ...kept, [term]: true };
+    const loo = typicalMiss(looPairs(live, asOf, params, trial, fittedMultipleFor));
+    const wf = typicalMiss(wfPairsOf(live, asOf, params, trial, fittedMultipleFor));
+    if (loo <= prevLoo && wf <= prevWf) {
+      kept[term] = true;
+      prevLoo = loo;
+      prevWf = wf;
+    }
+  }
+  return kept;
+}
+
 /** The fitted power law and terms of a live set: fit (a, b), then ablate the terms. */
 function fitOnLive(live: LiveEntry[], asOf: string, params: ModelParams): {
   a: number;
   b: number;
+  catAdj: Map<string | null, number>;
   terms: TermSwitches;
   term_tests: TermTest[];
 } {
   const { a, b } = powerLawFit(live);
-  const { terms, tests } = ablateTerms(live, asOf, params);
-  return { a, b, terms, term_tests: tests };
+  const catAdj = categoryAdj(live, { a, b });
+  const { terms: ablationTerms, tests } = ablateTerms(live, asOf, params);
+  const twoTest = twoTestTerms(live, asOf, params);
+  const terms: TermSwitches = {
+    growth: ablationTerms.growth && twoTest.growth,
+    maturity: ablationTerms.maturity && twoTest.maturity,
+    breadth: ablationTerms.breadth && twoTest.breadth,
+  };
+  const term_tests = tests.map((t) => ({ ...t, kept: terms[t.term] }));
+  return { a, b, catAdj, terms, term_tests };
 }
 
 /** The peer launch odds: the share of a category's candidates that have launched so far,
@@ -729,6 +873,7 @@ export function fitModel(snapshot: Snapshot, params: ModelParams = MODEL_PARAMS)
   if (live.length < 10) return null;
   const fit = fitOnLive(live, snapshot.as_of, params);
   const odds = launchOdds(snapshot, live);
+  const oddsModel = fitOddsModel(snapshot);
   const categories: CategoryOdds[] = [...odds.byCat.keys()]
     .sort((a, b) => (a ?? 'Other') < (b ?? 'Other') ? -1 : (a ?? 'Other') > (b ?? 'Other') ? 1 : 0)
     .map((cat) => ({
@@ -736,6 +881,18 @@ export function fitModel(snapshot: Snapshot, params: ModelParams = MODEL_PARAMS)
       n_live: live.filter((l) => l.p.category === cat).length,
       launch_p: round4(odds.byCat.get(cat) ?? odds.global),
     }));
+  const category_adj = [...fit.catAdj.entries()]
+    .sort((x, y) => (x[0] ?? 'Other') < (y[0] ?? 'Other') ? -1 : (x[0] ?? 'Other') > (y[0] ?? 'Other') ? 1 : 0)
+    .map(([category, adj]) => ({ category, adj: round4(adj), n: live.filter((l) => l.p.category === category).length }));
+  const looResid = looPairs(live, snapshot.as_of, params, fit.terms, fittedMultipleFor)
+    .map((x) => Math.log(x.actual / x.pred))
+    .sort((x, y) => x - y);
+  const range_q = {
+    q10: round4(percentileSorted(looResid, 0.1)),
+    q25: round4(percentileSorted(looResid, 0.25)),
+    q75: round4(percentileSorted(looResid, 0.75)),
+    q90: round4(percentileSorted(looResid, 0.9)),
+  };
   return {
     intercept: round4(fit.a),
     exponent: round4(fit.b),
@@ -744,6 +901,121 @@ export function fitModel(snapshot: Snapshot, params: ModelParams = MODEL_PARAMS)
     categories,
     launch_global: round4(odds.global),
     launch_pseudo: LAUNCH_PSEUDO,
+    category_adj,
+    odds_model: oddsModel,
+    range_q,
+  };
+}
+
+/** One dated peer for the odds model: a protocol whose outcome is on record. */
+interface Peer {
+  p: SnapshotProtocol;
+  y: number;
+}
+
+/** The dated peers: live-token protocols (outcome 1) and launch candidates (outcome 0)
+ *  with a listing date, slug-sorted so every fit reproduces byte for byte. Set-aside
+ *  products never count: they cannot launch. */
+function peersOf(snapshot: Snapshot): Peer[] {
+  const liveSlugs = new Set(liveForCalibration(snapshot).map((l) => l.p.slug));
+  return snapshot.protocols
+    .filter((p) => p.listed_at !== null && Number.isFinite(Date.parse(`${p.listed_at}T00:00:00Z`)) && (liveSlugs.has(p.slug) || isCandidate(p)))
+    .sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
+    .map((p) => ({ p, y: liveSlugs.has(p.slug) ? 1 : 0 }));
+}
+
+/** The odds model's raw features for one protocol: intercept, log TVL, clamped 7-day
+ *  growth, log chain count, log age, then one dummy per category. */
+function oddsFeatures(p: SnapshotProtocol, asOf: string, cats: (string | null)[]): number[] {
+  const age = ageDays(asOf, p.listed_at) ?? 365;
+  const f = [1, Math.log(Math.max(p.tvl_usd, 1)), Math.min(100, Math.max(-50, finite(p.change_7d, 0))) / 100, Math.log(Math.max(p.chains.length, 1)), Math.log(1 + age)];
+  for (const c of cats) f.push(p.category === c ? 1 : 0);
+  return f;
+}
+
+/** Fit the logistic odds by deterministic gradient descent (fixed steps, L2 on the
+ *  non-intercept weights). Continuous features are standardised on the training set. */
+function fitLogistic(peers: Peer[], asOf: string, cats: (string | null)[]): { weights: number[]; mu: number[]; sd: number[] } {
+  const X = peers.map((r) => oddsFeatures(r.p, asOf, cats));
+  const Y = peers.map((r) => r.y);
+  const d = X[0]!.length;
+  const nCont = 5;
+  const mu = new Array<number>(d).fill(0);
+  const sd = new Array<number>(d).fill(1);
+  for (let j = 1; j < nCont; j++) {
+    mu[j] = X.reduce((s, x) => s + x[j]!, 0) / X.length;
+    sd[j] = Math.sqrt(X.reduce((s, x) => s + (x[j]! - mu[j]!) ** 2, 0) / X.length) || 1;
+  }
+  const Xs = X.map((x) => x.map((v, j) => (j >= 1 && j < nCont ? (v - mu[j]!) / sd[j]! : v)));
+  const w = new Array<number>(d).fill(0);
+  const iters = 300;
+  const lr = 0.05;
+  const lambda = 1.0;
+  for (let it = 0; it < iters; it++) {
+    const grad = new Array<number>(d).fill(0);
+    for (let i = 0; i < Xs.length; i++) {
+      const z = Xs[i]!.reduce((s, v, j) => s + v * w[j]!, 0);
+      const pr = 1 / (1 + Math.exp(-z));
+      for (let j = 0; j < d; j++) grad[j]! += (pr - Y[i]!) * Xs[i]![j]!;
+    }
+    for (let j = 0; j < d; j++) {
+      grad[j] = grad[j]! / Xs.length + (j === 0 ? 0 : (lambda * w[j]!) / Xs.length);
+      w[j]! -= lr * grad[j]!;
+    }
+  }
+  return { weights: w, mu, sd };
+}
+
+/** The logistic odds one protocol gets from a fitted odds model. */
+function predictOdds(model: OddsModel, p: SnapshotProtocol, asOf: string): number {
+  const x = oddsFeatures(p, asOf, model.cats).map((v, j) => (j >= 1 && j < 5 ? (v - model.mu[j]!) / model.sd[j]! : v));
+  const z = x.reduce((s, v, j) => s + v * model.weights[j]!, 0);
+  return 1 / (1 + Math.exp(-z));
+}
+
+/** The Brier score of probability predictions against 0/1 outcomes. */
+function brierOf(pairs: { p: number; y: number }[]): number {
+  if (pairs.length === 0) return 0;
+  return round4(pairs.reduce((s, x) => s + (x.p - x.y) ** 2, 0) / pairs.length);
+}
+
+/** The fitted logistic odds model with its held-out Brier scores: 10-fold cross-validation
+ *  (slug order) and older-to-newer, each beside the base rate's. Null below 40 peers. */
+function fitOddsModel(snapshot: Snapshot): OddsModel | null {
+  const peers = peersOf(snapshot);
+  if (peers.length < 40) return null;
+  const cats = [...new Set(peers.map((r) => r.p.category))].sort((a, b) => (a ?? 'Other') < (b ?? 'Other') ? -1 : (a ?? 'Other') > (b ?? 'Other') ? 1 : 0);
+  const full = fitLogistic(peers, snapshot.as_of, cats);
+  const baseRate = peers.reduce((s, r) => s + r.y, 0) / peers.length;
+  const cvPairs: { p: number; y: number }[] = [];
+  const cvBase: { p: number; y: number }[] = [];
+  for (let k = 0; k < 10; k++) {
+    const test = peers.filter((_, i) => i % 10 === k);
+    const train = peers.filter((_, i) => i % 10 !== k);
+    const m = fitLogistic(train, snapshot.as_of, cats);
+    const model: OddsModel = { ...m, cats, n_peers: train.length, brier_cv: 0, brier_wf: 0, brier_base_cv: 0, brier_base_wf: 0 };
+    const trainBase = train.reduce((s, r) => s + r.y, 0) / train.length;
+    for (const r of test) {
+      cvPairs.push({ p: predictOdds(model, r.p, snapshot.as_of), y: r.y });
+      cvBase.push({ p: trainBase, y: r.y });
+    }
+  }
+  const dated = [...peers].sort((a, b) => (a.p.listed_at as string) < (b.p.listed_at as string) ? -1 : (a.p.listed_at as string) > (b.p.listed_at as string) ? 1 : a.p.slug < b.p.slug ? -1 : 1);
+  const cut = Math.floor(dated.length / 2);
+  const wfFit = fitLogistic(dated.slice(0, cut), snapshot.as_of, cats);
+  const wfModel: OddsModel = { ...wfFit, cats, n_peers: cut, brier_cv: 0, brier_wf: 0, brier_base_cv: 0, brier_base_wf: 0 };
+  const wfPairs = dated.slice(cut).map((r) => ({ p: predictOdds(wfModel, r.p, snapshot.as_of), y: r.y }));
+  const wfBaseRate = dated.slice(0, cut).reduce((s, r) => s + r.y, 0) / cut;
+  return {
+    weights: full.weights.map(round4),
+    mu: full.mu.map(round4),
+    sd: full.sd.map(round4),
+    cats,
+    n_peers: peers.length,
+    brier_cv: brierOf(cvPairs),
+    brier_wf: brierOf(wfPairs),
+    brier_base_cv: brierOf(cvBase),
+    brier_base_wf: brierOf(wfPairs.map((x) => ({ p: wfBaseRate, y: x.y }))),
   };
 }
 
@@ -791,7 +1063,7 @@ export function blindTest(snapshot: Snapshot, params: ModelParams = MODEL_PARAMS
   const baselinePairs = looPairs(live, snapshot.as_of, params, ALL_TERMS, globalMultipleFor(params));
   const baseline = summarise(baselinePairs);
   const terms = fitted?.terms ?? ALL_TERMS;
-  const fittedPairs = looPairs(live, snapshot.as_of, params, terms, powerMultipleFor);
+  const fittedPairs = looPairs(live, snapshot.as_of, params, terms, fittedMultipleFor);
   const fittedSummary = summarise(fittedPairs);
   if (baseline === null || fittedSummary === null) return null;
 
@@ -808,7 +1080,9 @@ export function blindTest(snapshot: Snapshot, params: ModelParams = MODEL_PARAMS
     const wfBaseSummary = summarise(wfBasePairs);
     walkForwardBaseline = wfBaseSummary === null ? null : { ...wfBaseSummary, n_train: train.length };
     const nested = fitOnLive(train, snapshot.as_of, params);
-    const wfPairs = walkForwardPairs(test, snapshot.as_of, params, nested.terms, (p) => powerMultiple(nested, p.tvl_usd));
+    const wfPairs = walkForwardPairs(test, snapshot.as_of, params, nested.terms, (p) =>
+      Math.min(MULTIPLE_GUARD_CAP, Math.max(MULTIPLE_GUARD_FLOOR, powerMultiple(nested, p.tvl_usd) * Math.exp(nested.catAdj.get(p.category) ?? 0))),
+    );
     const wfSummary = summarise(wfPairs);
     walkForward = wfSummary === null ? null : { ...wfSummary, n_train: train.length };
     if (walkForward !== null && walkForwardBaseline !== null) walkForwardCi = bootstrapCi(wfPairs, wfBasePairs);
@@ -841,11 +1115,14 @@ export function buildBoard(snapshot: Snapshot, params: ModelParams = MODEL_PARAM
   }
   const terms = fitted?.terms ?? ALL_TERMS;
   const power = fitted ? { a: fitted.intercept, b: fitted.exponent } : null;
+  const adjByCat = new Map<string | null, number>((fitted?.category_adj ?? []).map((c) => [c.category, c.adj]));
   const launchByCat = new Map<string | null, number>((fitted?.categories ?? []).map((c) => [c.category, c.launch_p]));
   const scored = [...chosen.values()].map((p) => {
-    const multiple = power ? powerMultiple(power, p.tvl_usd) : calibration.multiple;
+    const multiple = power
+      ? Math.min(MULTIPLE_GUARD_CAP, Math.max(MULTIPLE_GUARD_FLOOR, powerMultiple(power, p.tvl_usd) * Math.exp(adjByCat.get(p.category) ?? 0)))
+      : calibration.multiple;
     const v = impliedValue(p, snapshot.as_of, params, multiple, terms);
-    const launchP = launchByCat.get(p.category) ?? 1;
+    const launchP = fitted?.odds_model ? round4(predictOdds(fitted.odds_model, p, snapshot.as_of)) : (launchByCat.get(p.category) ?? 1);
     const expected = Math.max(1, Math.round(v.implied * launchP));
     return { p, ...v, multiple, launchP, expected };
   });
@@ -867,6 +1144,10 @@ export function buildBoard(snapshot: Snapshot, params: ModelParams = MODEL_PARAM
     implied_value_usd: s.expected,
     raw_implied_value_usd: s.implied,
     launch_probability: round4(s.launchP),
+    range_p25_usd: fitted?.range_q ? Math.max(1, Math.round(s.implied * Math.exp(fitted.range_q.q25))) : null,
+    range_p75_usd: fitted?.range_q ? Math.max(1, Math.round(s.implied * Math.exp(fitted.range_q.q75))) : null,
+    range_p10_usd: fitted?.range_q ? Math.max(1, Math.round(s.implied * Math.exp(fitted.range_q.q10))) : null,
+    range_p90_usd: fitted?.range_q ? Math.max(1, Math.round(s.implied * Math.exp(fitted.range_q.q90))) : null,
     model: {
       base_multiple: round4(s.multiple),
       growth_pct: s.growthPct,
@@ -920,7 +1201,9 @@ const FARM_SENSITIVITY_SHARES = [0.05, 0.1, 0.2];
 /** The yearly opportunity rate on capital that earns nothing inside the farm position. */
 const FARM_OPP_RATE = 0.05;
 /** The hourly bar a farm must clear to be worth the work, in dollars. */
-const FARM_BAR_USD_PER_HOUR = 5;
+const FARM_BAR_USD_PER_HOUR = 25;
+/** The yearly T-bill rate the farm's net must beat on its capital over the hold. */
+const FARM_TBILL_RATE = 0.04;
 /** Assumed gas per transaction by chain, in dollars: stated as an assumption, not measured. */
 const GAS_BY_CHAIN: Record<string, number> = { Ethereum: 12, Arbitrum: 1, Base: 1, Solana: 0.5, 'BNB Chain': 1 };
 const GAS_DEFAULT = 2;
@@ -968,6 +1251,7 @@ function farmEconomics(p: SnapshotProtocol, ev: number, age: number | null): Far
     const reward = share * sRef * ev;
     const net = reward - cost;
     const usdph = net / hours;
+    const tbill = (c * FARM_TBILL_RATE * hold) / 365;
     return {
       capital: c,
       reward: Math.round(reward),
@@ -975,7 +1259,7 @@ function farmEconomics(p: SnapshotProtocol, ev: number, age: number | null): Far
       net: Math.round(net),
       usd_per_hour: round2(usdph),
       s_star: round4(cost / (share * ev)),
-      verdict: net < 0 ? 'SKIP' : usdph >= FARM_BAR_USD_PER_HOUR ? 'FARM' : 'TIPIS',
+      verdict: net > tbill && usdph >= FARM_BAR_USD_PER_HOUR ? 'FARM' : net > 0 ? 'TIPIS' : 'SKIP',
     };
   };
   const bestTier = (tiers: FarmTier[]): FarmTier => {
@@ -1099,7 +1383,7 @@ export function setAsideRows(snapshot: Snapshot): SetAsideRow[] {
 }
 
 /** A board row's dashboard form, with its farm plan and its watchlist flag. */
-export function radarRow(row: BoardRow, watchlist: ReadonlySet<string>): RadarRow {
+export function radarRow(row: BoardRow, watchlist: ReadonlySet<string>, rankRange?: { low: number; high: number }): RadarRow {
   return {
     rank: row.rank,
     slug: row.slug,
@@ -1114,6 +1398,12 @@ export function radarRow(row: BoardRow, watchlist: ReadonlySet<string>): RadarRo
     implied_value_usd: row.implied_value_usd,
     raw_implied_value_usd: row.raw_implied_value_usd,
     launch_probability: row.launch_probability,
+    range_p25_usd: row.range_p25_usd,
+    range_p75_usd: row.range_p75_usd,
+    range_p10_usd: row.range_p10_usd,
+    range_p90_usd: row.range_p90_usd,
+    rank_low: rankRange?.low ?? row.rank,
+    rank_high: rankRange?.high ?? row.rank,
     multiple: row.model.base_multiple,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
@@ -1121,6 +1411,145 @@ export function radarRow(row: BoardRow, watchlist: ReadonlySet<string>): RadarRo
     watchlist: watchlist.has(row.slug),
     farm_steps: row.farm_steps,
     farm: row.farm,
+  };
+}
+
+/** Rank ranges from bootstrap refits of the value model: resample the live set with
+ *  replacement (fixed seed, so the ranges reproduce), refit the power law and category
+ *  adjustment, and re-rank the board with the launch odds held fixed. */
+const RANK_REFITS = 100;
+const RANK_REFIT_SEED = 20261126;
+function rankRanges(snapshot: Snapshot, params: ModelParams, fitted: FittedModel | null, board: BoardRow[]): Map<string, { low: number; high: number }> {
+  const out = new Map<string, { low: number; high: number }>();
+  const live = liveForCalibration(snapshot);
+  if (fitted === null || live.length < 10 || board.length === 0) return out;
+  const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
+  const rand = mulberry32(RANK_REFIT_SEED);
+  const ranks = new Map<string, number[]>(board.map((r) => [r.slug, []]));
+  for (let b = 0; b < RANK_REFITS; b++) {
+    const sample: LiveEntry[] = [];
+    for (let i = 0; i < live.length; i++) sample.push(live[Math.floor(rand() * live.length)]!);
+    const fit = powerLawFit(sample);
+    const adj = categoryAdj(sample, fit);
+    const scored = board.map((r) => {
+      const p = index.get(r.slug)!;
+      const multiple = Math.min(MULTIPLE_GUARD_CAP, Math.max(MULTIPLE_GUARD_FLOOR, powerMultiple(fit, p.tvl_usd) * Math.exp(adj.get(p.category) ?? 0)));
+      const { implied } = impliedValue(p, snapshot.as_of, params, multiple, fitted.terms);
+      return { slug: r.slug, ev: implied * r.launch_probability };
+    });
+    scored.sort((x, y) => y.ev - x.ev || (x.slug < y.slug ? -1 : x.slug > y.slug ? 1 : 0));
+    scored.forEach((s, i) => ranks.get(s.slug)!.push(i + 1));
+  }
+  for (const [slug, arr] of ranks) out.set(slug, { low: Math.min(...arr), high: Math.max(...arr) });
+  return out;
+}
+
+/** The category-rate odds' Brier scores, the previous model's rule, for the evidence table. */
+function categoryRateBrier(snapshot: Snapshot): { cv: number; wf: number } {
+  const peers = peersOf(snapshot);
+  if (peers.length < 40) return { cv: 0, wf: 0 };
+  const rate = (set: Peer[], cat: string | null): number => {
+    const g = set.reduce((s, r) => s + r.y, 0) / set.length;
+    const inCat = set.filter((r) => r.p.category === cat);
+    return (inCat.reduce((s, r) => s + r.y, 0) + LAUNCH_PSEUDO * g) / (inCat.length + LAUNCH_PSEUDO);
+  };
+  const cv: { p: number; y: number }[] = [];
+  for (let k = 0; k < 10; k++) {
+    const test = peers.filter((_, i) => i % 10 === k);
+    const train = peers.filter((_, i) => i % 10 !== k);
+    for (const r of test) cv.push({ p: rate(train, r.p.category), y: r.y });
+  }
+  const dated = [...peers].sort((a, b) => (a.p.listed_at as string) < (b.p.listed_at as string) ? -1 : (a.p.listed_at as string) > (b.p.listed_at as string) ? 1 : a.p.slug < b.p.slug ? -1 : 1);
+  const cut = Math.floor(dated.length / 2);
+  const wf = dated.slice(cut).map((r) => ({ p: rate(dated.slice(0, cut), r.p.category), y: r.y }));
+  return { cv: brierOf(cv), wf: brierOf(wf) };
+}
+
+/** The evidence tables: every kept claim tested two ways, with noise controls. */
+function evidenceTables(snapshot: Snapshot, params: ModelParams, fitted: FittedModel | null): Evidence | null {
+  const live = liveForCalibration(snapshot);
+  if (fitted === null || live.length < 10) return null;
+  const asOf = snapshot.as_of;
+  const none: TermSwitches = { growth: false, maturity: false, breadth: false };
+  const missRow = (name: string, terms: TermSwitches, rule: MultipleFor, kept: boolean): EvidenceTerm => ({
+    name,
+    loo_miss: round4(typicalMiss(looPairs(live, asOf, params, terms, rule))),
+    wf_miss: round4(typicalMiss(wfPairsOf(live, asOf, params, terms, rule))),
+    kept,
+  });
+  const value_terms: EvidenceTerm[] = [
+    missRow('flat median multiple', none, globalMultipleFor(params), false),
+    missRow('size curve (power law)', none, powerMultipleFor, true),
+    missRow('+ category effect', none, fittedMultipleFor, true),
+    missRow('+ 7-day growth', { ...none, growth: true }, fittedMultipleFor, fitted.terms.growth),
+    missRow('+ age with no token', { growth: true, maturity: true, breadth: false }, fittedMultipleFor, fitted.terms.maturity),
+    missRow('+ chain count', ALL_TERMS, fittedMultipleFor, fitted.terms.breadth),
+  ];
+  // Noise control: the full term set, but each protocol's growth taken from another row.
+  const bySlug = [...live].sort((a, b) => (a.p.slug < b.p.slug ? -1 : 1));
+  const shuffled = new Map(bySlug.map((l, i) => [l.p.slug, bySlug[(i + 1) % bySlug.length]!.p.change_7d]));
+  const noisePairs = (pairs: BlindPair[]): BlindPair[] => pairs;
+  const noiseLoo = live.map((l, i) => {
+    const rest = live.filter((_, j) => j !== i);
+    const p2 = { ...l.p, change_7d: shuffled.get(l.p.slug) ?? null };
+    const { implied } = impliedValue(p2, asOf, params, fittedMultipleFor(rest, l.p), ALL_TERMS);
+    return { pred: implied, actual: l.p.mcap_usd as number, tvl_usd: l.p.tvl_usd };
+  });
+  const dated = datedLive(live);
+  const cut = Math.floor(dated.length / 2);
+  const noiseWf = dated.slice(cut).map((l) => {
+    const p2 = { ...l.p, change_7d: shuffled.get(l.p.slug) ?? null };
+    const { implied } = impliedValue(p2, asOf, params, fittedMultipleFor(dated.slice(0, cut), l.p), ALL_TERMS);
+    return { pred: implied, actual: l.p.mcap_usd as number, tvl_usd: l.p.tvl_usd };
+  });
+  value_terms.push({ name: 'control: growth of another row', loo_miss: round4(typicalMiss(noisePairs(noiseLoo))), wf_miss: round4(typicalMiss(noiseWf)), kept: false });
+
+  const om = fitted.odds_model;
+  const catBrier = categoryRateBrier(snapshot);
+  const odds_terms: EvidenceTerm[] = om
+    ? [
+        { name: 'base rate', loo_miss: om.brier_base_cv, wf_miss: om.brier_base_wf, kept: false },
+        { name: 'category rate (previous model)', loo_miss: catBrier.cv, wf_miss: catBrier.wf, kept: false },
+        { name: 'logistic: log TVL, growth, chains, age, category', loo_miss: om.brier_cv, wf_miss: om.brier_wf, kept: true },
+      ]
+    : [];
+
+  let range_coverage: Evidence['range_coverage'] = null;
+  if (fitted.range_q) {
+    const resid = looPairs(live, asOf, params, fitted.terms, fittedMultipleFor).map((x) => Math.log(x.actual / x.pred));
+    let n50 = 0;
+    let n80 = 0;
+    resid.forEach((r, i) => {
+      const rest = resid.filter((_, j) => j !== i).sort((a, b) => a - b);
+      if (r >= percentileSorted(rest, 0.25) && r <= percentileSorted(rest, 0.75)) n50++;
+      if (r >= percentileSorted(rest, 0.1) && r <= percentileSorted(rest, 0.9)) n80++;
+    });
+    const trainResid = dated.slice(0, cut).map((l, i, arr) => {
+      const rest = arr.filter((_, j) => j !== i);
+      const { implied } = impliedValue(l.p, asOf, params, fittedMultipleFor(rest, l.p), fitted.terms);
+      return Math.log((l.p.mcap_usd as number) / implied);
+    }).sort((a, b) => a - b);
+    const testResid = wfPairsOf(live, asOf, params, fitted.terms, fittedMultipleFor).map((x) => Math.log(x.actual / x.pred));
+    const inside = (lo: number, hi: number): number => (testResid.length === 0 ? 0 : testResid.filter((r) => r >= lo && r <= hi).length / testResid.length);
+    range_coverage = {
+      loo_50: round4(n50 / resid.length),
+      loo_80: round4(n80 / resid.length),
+      wf_50: round4(inside(percentileSorted(trainResid, 0.25), percentileSorted(trainResid, 0.75))),
+      wf_80: round4(inside(percentileSorted(trainResid, 0.1), percentileSorted(trainResid, 0.9))),
+      width_50: round4(Math.exp(fitted.range_q.q75 - fitted.range_q.q25)),
+      width_80: round4(Math.exp(fitted.range_q.q90 - fitted.range_q.q10)),
+    };
+  }
+  return {
+    value_terms,
+    odds_terms,
+    odds_n_peers: om?.n_peers ?? 0,
+    brier_cv: om?.brier_cv ?? 0,
+    brier_wf: om?.brier_wf ?? 0,
+    brier_base_cv: om?.brier_base_cv ?? 0,
+    brier_base_wf: om?.brier_base_wf ?? 0,
+    range_coverage,
+    rank_refits: RANK_REFITS,
   };
 }
 
@@ -1151,6 +1580,18 @@ export function buildRadar(snapshot: Snapshot, params: ModelParams = MODEL_PARAM
       skip: at.filter((x) => x.verdict === 'SKIP').length,
     };
   });
+  const ranges = rankRanges(snapshot, params, fitted, board);
+  const liveTotal = snapshot.protocols.filter((p) => !isPreToken(p)).length;
+  const reasonCounts = new Map<string, number>();
+  for (const s of setAside) reasonCounts.set(s.reason, (reasonCounts.get(s.reason) ?? 0) + 1);
+  const accounting = [
+    { group: 'ranked: no token on record, stands alone', n: board.length, note: 'the board' },
+    { group: 'token trades, priced comp', n: calibration.protocols, note: 'fitted the value model' },
+    { group: 'token on record, no usable cap', n: liveTotal - calibration.protocols, note: 'never priced, never ranked' },
+    ...[...reasonCounts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .map(([reason, n]) => ({ group: `set aside: ${reason.split(':')[0]!.toLowerCase()}`, n, note: reason })),
+  ];
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -1169,7 +1610,7 @@ export function buildRadar(snapshot: Snapshot, params: ModelParams = MODEL_PARAM
     live_total: snapshot.protocols.filter((p) => !isPreToken(p)).length,
     overlap,
     farm_sensitivity_counts: farmSensitivityCounts,
-    rows: board.map((r) => radarRow(r, watch)),
+    rows: board.map((r) => radarRow(r, watch, ranges.get(r.slug))),
     live,
     // Every live-token protocol the model was fitted on, for the detail view's peer
     // comparison. Display only: no board row, rank or verdict reads this list.
@@ -1177,6 +1618,8 @@ export function buildRadar(snapshot: Snapshot, params: ModelParams = MODEL_PARAM
       .map((l) => ({ name: l.p.name, category: l.p.category, tvl_usd: l.p.tvl_usd, mcap_usd: l.p.mcap_usd as number }))
       .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
     set_aside: setAside,
+    accounting,
+    evidence: evidenceTables(snapshot, params, fitted),
   };
   return { board, radar };
 }

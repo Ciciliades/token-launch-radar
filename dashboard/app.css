@@ -171,3 +171,20 @@ tbody tr:last-child td { border-bottom: 0; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; }
 }
+
+.integrity { font-size: 12.5px; color: var(--sky); margin: 10px 0 0; }
+.integrity.bad { color: var(--neg); }
+.acct { margin-top: 12px; }
+.acct-title { font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+.acct-bar { display: flex; height: 12px; border-radius: 6px; overflow: hidden; border: 1px solid var(--border); }
+.acct-bar i { display: block; height: 100%; }
+.acct-0 { background: var(--amber); }
+.acct-1 { background: var(--sky); }
+.acct-2 { background: #64748b; }
+.acct-3 { background: #b45309; }
+.acct-4 { background: #475569; }
+.acct-5 { background: #334155; }
+.sub-range { display: block; font-size: 11px; color: var(--muted); font-family: var(--font-num); }
+.evidence h3 { margin-top: 18px; }
+.ev { margin-top: 10px; }
+.ev h4 { margin: 0 0 6px; font-size: 13px; }

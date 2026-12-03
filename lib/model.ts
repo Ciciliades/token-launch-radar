@@ -224,6 +224,13 @@ export interface FarmStep {
   text: string;
   cost: string;
   time: string;
+  /** Schedule label derived from the plan's own inputs (setup day, the 48-hour
+   *  return, the weekly cadence, the hold length) — never a hand-written date. */
+  day: string;
+  /** Transaction count for this step, following the transactions farmEconomics
+   *  prices (deposit, return, unwind, plus one per week of hold); steps with no
+   *  on-chain action (wallet setup, holding, page checks) are 0 tx. */
+  tx: string;
 }
 
 /** One capital tier of a farm plan's economics, at the reference farmer share. */
@@ -1162,9 +1169,10 @@ export function buildBoard(snapshot: Snapshot, params: ModelParams = MODEL_PARAM
   return { board, calibration };
 }
 
-/** A step as one string: action, cost and time, inside the gate's 20 to 600 characters. */
+/** A step as one string: schedule, transaction count, action, cost and time,
+ *  inside the gate's 20 to 600 characters. */
 export function stepText(step: FarmStep): string {
-  let s = `${step.text} Cost: ${step.cost}. Time: ${step.time}.`;
+  let s = `${step.day} · ${step.tx} — ${step.text} Cost: ${step.cost}. Time: ${step.time}.`;
   if (s.length > 600) s = `${s.slice(0, 596)}...`;
   if (s.length < 20) s = `${s} Keep the position open and re-check the protocol's own page.`;
   return s;
@@ -1338,14 +1346,21 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
   const g = fmtGas(gasPerTx(chain));
+  // Schedule and transaction labels, derived only from inputs already in the plan:
+  // setup happens on day 1 (steps 1-2, "to set up"); the return is 48 hours later
+  // (day 3); weekly actions and checks start one week after setup (day 8) and repeat
+  // every 7 days; the hold runs day 1 to day `hold`; the unwind closes the hold.
+  // Transaction counts follow the transactions farmEconomics prices (3 + one per
+  // week of hold): the deposit, the return and the unwind are 1 tx each, each weekly
+  // action is 1 tx, and wallet setup, holding and page checks are 0 tx.
   return [
-    { text: 'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.', cost: `about ${g} of gas for the first transaction`, time: '5 minutes' },
-    { text: actionFor(p, capital, chain), cost: `$${capital} of capital and about ${g} of gas`, time: '20 minutes to set up' },
-    { text: `Return after 48 hours and make a second qualifying action on ${p.name}, so the wallet shows repeat activity rather than a single visit.`, cost: `about ${g} of gas`, time: '10 minutes' },
-    { text: 'Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.', cost: `about ${g} of gas a week`, time: '10 minutes a week' },
-    { text: `Hold the position for at least ${hold} days so the activity lands in more than one snapshot window.`, cost: `the $${capital} stays in the position`, time: `${hold} days` },
-    { text: `Open ${p.name}'s own points or rewards page once a week and record the balance, so a missing snapshot is noticed early.`, cost: 'no fee to check', time: '10 minutes a week' },
-    { text: 'When you unwind, claim only from the link the protocol itself publishes, never pay anyone to claim, and write the wallet, the dates and every transaction in a farm log.', cost: `about ${g} of gas to unwind, and nothing to claim`, time: '20 minutes' },
+    { text: 'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.', cost: 'no on-chain cost for this step', time: '5 minutes', day: 'Day 1', tx: '0 tx' },
+    { text: actionFor(p, capital, chain), cost: `$${capital} of capital (the plan's starting position size, separate from the $100/$1,000/$5,000 economics tiers below) and about ${g} of gas`, time: '20 minutes to set up', day: 'Day 1', tx: '1 tx' },
+    { text: `Return after 48 hours and make a second qualifying action on ${p.name}, so the wallet shows repeat activity rather than a single visit.`, cost: `about ${g} of gas`, time: '10 minutes', day: 'Day 3', tx: '1 tx' },
+    { text: 'Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.', cost: `about ${g} of gas a week`, time: '10 minutes a week', day: 'Day 8, then every 7 days', tx: '1 tx a week' },
+    { text: `Hold the position for at least ${hold} days so the activity lands in more than one snapshot window.`, cost: `the $${capital} stays in the position`, time: `${hold} days`, day: `Days 1-${hold}`, tx: '0 tx' },
+    { text: `Open ${p.name}'s own points or rewards page once a week and record the balance, so a missing snapshot is noticed early.`, cost: 'no fee to check', time: '10 minutes a week', day: 'Day 8, then every 7 days', tx: '0 tx' },
+    { text: 'When you unwind, claim only from the link the protocol itself publishes, never pay anyone to claim, and write the wallet, the dates and every transaction in a farm log.', cost: `about ${g} of gas to unwind, and nothing to claim`, time: '20 minutes', day: `Day ${hold}`, tx: '1 tx' },
   ];
 }
 

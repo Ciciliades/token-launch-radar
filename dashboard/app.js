@@ -1,7 +1,5 @@
-// Token Launch Radar dashboard. It reads window.TOKEN_RADAR (written beside dashboard/ by
-// main.ts) and renders the ranked candidates, the live-token comparables, the set-aside
-// products, a per-protocol detail drawer, and a model sandbox that re-ranks the board live.
-// No network: every byte it shows comes from the snapshot data beside it.
+// Token Launch Radar dashboard: reads window.TOKEN_RADAR beside dashboard/ and renders
+// the ranked board, detail drawer and model sandbox. No network.
 (function () {
   'use strict';
 
@@ -42,11 +40,9 @@
     };
   }
 
-  // The model in one function, mirroring lib/model.ts exactly: the page recomputes a row
-  // from the snapshot figures, so the page and the board visibly run the same arithmetic.
-  // The board ranks by expected value: the fitted implied value times the peer launch
-  // odds. A dropped term's multiplier is 1 in the board; the sandbox lets a reader try
-  // their own weights, so a dropped term only stays locked while the sandbox is off.
+  // The model in one function, mirroring lib/model.ts exactly, so page and board run
+  // the same arithmetic. Board ranks by expected value; a dropped term stays locked
+  // at 1 while the sandbox is off.
   function fittedTerms() {
     return DATA.fitted_model ? DATA.fitted_model.terms : { growth: true, maturity: true, breadth: true };
   }
@@ -61,8 +57,7 @@
     var breadth = (!t.breadth && !state.sandboxActive) ? 1 : 1 + extra * p.breadth_weight;
     return { growthMult: growthMult, maturity: maturity, breadth: breadth, growthPct: growth, age: age };
   }
-  // The base multiple at one TVL: the fitted power law's exp(a) * TVL^(b-1), wide-guarded
-  // exactly as in lib/model.ts; without a fitted model, the single global multiple.
+  // Base multiple at one TVL: the fitted power law's exp(a) * TVL^(b-1), wide-guarded as in lib/model.ts.
   function adjOf(category) {
     var list = (DATA.fitted_model && DATA.fitted_model.category_adj) || [];
     for (var i = 0; i < list.length; i++) if (list[i].category === category) return list[i].adj;
@@ -83,9 +78,8 @@
     var odds = row.launch_probability === undefined ? 1 : row.launch_probability;
     return Math.max(1, Math.round(impliedOf(row, p) * odds));
   }
-  // Farm economics, mirrored from the model: the expected reward is the farmer's share of
-  // TVL times the farmer share of the token's expected value; the costs are gas for the
-  // plan's transactions and, where the position earns no yield, the opportunity cost.
+  // Farm economics, mirrored from the model: reward is the farmer's TVL share times the
+  // farmer share of expected value; costs are gas plus opportunity cost where idle.
   var FARM_TIERS = [100, 1000, 5000];
   var FARM_S_REF = 0.1;
   var FARM_SENSITIVITY_SHARES = [0.05, 0.1, 0.2];
@@ -263,9 +257,7 @@
       return a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0;
     });
   }
-  // Candidates with effective values: the sandbox recomputes expected value and rank live.
-  // Ranks are computed over the whole board first, so a filtered view keeps each row's
-  // global rank instead of re-numbering the filtered list.
+  // The sandbox recomputes value and rank live; ranks stay global in a filtered view.
   function candidateRows() {
     var p = effectiveParams();
     var ranked = DATA.rows.map(function (r) {
